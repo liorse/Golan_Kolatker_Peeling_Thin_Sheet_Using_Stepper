@@ -34,11 +34,13 @@ const CH340_VID = '1a86';
 const CH340_PID = '7523';
 
 const HTML_PATH = path.join(__dirname, 'index.html');
-const LOG_COLUMNS = ['timestamp', 'time_ms', 'pos_um', 'speed_um_s', 'temp_c', 'heater_duty', 'state'];
+const LOG_COLUMNS = ['timestamp', 'time_ms', 'pos_um', 'speed_um_s', 'temp_c', 'heater_duty', 'state',
+                     'speed_set_um_s', 'temp_setpoint_c'];
 
 // ── Runtime state ─────────────────────────────────────────────────────────────
 let clients    = new Set();   // active WebSocket connections
 let latestMsg  = null;        // last heartbeat JSON (replayed to new clients)
+let latestProfile = null;     // last waypoint-list JSON (replayed to new clients)
 let currentPort = null;       // open SerialPort instance (null = disconnected)
 let loopActive  = false;      // false → serialLoop exits cleanly
 
@@ -95,6 +97,8 @@ function logRow(obj) {
     obj.temp_c != null ? Number(obj.temp_c).toFixed(1) : '',
     obj.heater_duty != null ? obj.heater_duty : '',
     obj.state || '',
+    obj.speed_active != null ? Number(obj.speed_active).toFixed(1) : (obj.speed_set != null ? obj.speed_set : ''),
+    obj.temp_setpoint != null ? Number(obj.temp_setpoint).toFixed(1) : '',
   ];
   logStream.write(row.join(',') + '\n');
   logRows++;
@@ -171,6 +175,13 @@ function setupPortHandlers(port, portPath, onClose) {
 
     let obj;
     try { obj = JSON.parse(line); } catch (_) { return; }
+
+    // Waypoint list — not a heartbeat: forward and cache, never log
+    if (obj.type === 'profile') {
+      latestProfile = line;
+      broadcast(line);
+      return;
+    }
 
     logDispatch(obj);
 
@@ -369,7 +380,8 @@ function startWS(wsPort) {
     wss.on('connection', ws => {
       clients.add(ws);
 
-      // Replay the latest heartbeat so the UI is populated immediately on connect
+      // Replay the latest waypoint list and heartbeat so the UI is populated immediately on connect
+      if (latestProfile) ws.send(latestProfile);
       if (latestMsg) ws.send(latestMsg);
 
       ws.on('message', raw => {

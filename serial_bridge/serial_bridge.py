@@ -71,6 +71,7 @@ HTML_PATH = Path(__file__).parent / "index.html"
 # ── Runtime globals (all asyncio-thread accesses except where noted) ──────────
 _clients: Set           = set()   # active browser WebSocket connections
 _latest:  Optional[str] = None    # last heartbeat JSON (sent to new clients on connect)
+_latest_profile: Optional[str] = None  # last waypoint-list JSON (sent to new clients on connect)
 _ser:     Optional[serial.Serial] = None   # current open serial port (None = disconnected)
 _ser_lock = threading.Lock()      # guards _ser for cross-thread safety
 
@@ -81,7 +82,8 @@ _log_writer = None          # csv.writer for _log_file
 _log_rows   = 0             # rows written in current log
 _prev_state = ""            # last seen state string (edge detection)
 
-LOG_COLUMNS = ["timestamp", "time_ms", "pos_um", "speed_um_s", "state"]
+LOG_COLUMNS = ["timestamp", "time_ms", "pos_um", "speed_um_s", "state",
+               "speed_set_um_s", "temp_c", "temp_setpoint_c"]
 
 
 def _log_open(obj: dict) -> None:
@@ -114,6 +116,9 @@ def _log_row(obj: dict) -> None:
         round(float(obj.get("pos_um",    0.0)), 2),
         round(float(obj.get("speed_um",  0.0)), 3),
         obj.get("state", ""),
+        obj.get("speed_active", obj.get("speed_set", "")),
+        obj.get("temp_c", ""),
+        obj.get("temp_setpoint", ""),
     ]
     _log_writer.writerow(row)
     _log_rows += 1
@@ -188,12 +193,13 @@ def _start_http(http_port: int) -> None:
 async def _ws_handler(websocket, path: str = '/ws') -> None:
     global _clients, _latest
     _clients.add(websocket)
-    # Replay the most recent heartbeat so the UI is populated immediately.
-    if _latest:
-        try:
-            await websocket.send(_latest)
-        except Exception:
-            pass
+    # Replay the most recent waypoint list and heartbeat so the UI is populated immediately.
+    for cached in (_latest_profile, _latest):
+        if cached:
+            try:
+                await websocket.send(cached)
+            except Exception:
+                pass
     try:
         async for raw in websocket:
             await _forward_to_serial(raw)
@@ -270,7 +276,7 @@ async def _serial_loop(port_arg: Optional[str], http_port: int) -> None:
     Maintain the serial connection.  On disconnect, poll every
     RECONNECT_INTERVAL seconds until the device reappears.
     """
-    global _ser, _latest
+    global _ser, _latest, _latest_profile
     loop = asyncio.get_event_loop()
 
     while True:
@@ -309,6 +315,12 @@ async def _serial_loop(port_arg: Optional[str], http_port: int) -> None:
                 try:
                     obj = json.loads(text)
                 except json.JSONDecodeError:
+                    continue
+
+                # Waypoint list — not a heartbeat: forward and cache, never log
+                if obj.get('type') == 'profile':
+                    _latest_profile = text
+                    await _broadcast(text)
                     continue
 
                 # Experiment logging — dispatch first so log_info reflects

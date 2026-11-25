@@ -24,6 +24,8 @@ const DIV_TOP_Y=33,DIV_BOT_Y=207;
 const STATE_Y=36,POS_Y=56,SETSPD_Y=76,RUNSPD_Y=96,ANGLE_Y=116,TOEND_Y=136,PEELT_Y=156;
 const BAR_X=20,BAR_Y=178,BAR_W=168,BAR_H=12;
 const fieldY=[60,82,104,126,148,170];
+const MAX_WP=32;
+let profile={rev:-1,on:false,wp:[]};  // waypoint list [pos_um,speed,temp|null,marked], sent apart from the heartbeat
 const tempFieldY=[60,82,104,126,148,170];
 const TCOL_X=200,TCOL_W=120;
 const TBAR_X=209,TBAR_W=40,TBAR_TOP=46,TBAR_BOT=220,TBAR_H=TBAR_BOT-TBAR_TOP;
@@ -95,7 +97,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.moveTo(cx-7,cy-11);ctx.lineTo(cx+7,cy-1);ctx.stroke();
     ctx.beginPath();ctx.moveTo(cx+7,cy-11);ctx.lineTo(cx-7,cy-1);ctx.stroke();
     setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-    ctx.fillStyle='#848484';ctx.fillText('v4.5.0',82,4);
+    ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
     return;
   }
   ctx.fillStyle=color;ctx.beginPath();ctx.arc(cx,cy,2,0,Math.PI*2);ctx.fill();
@@ -108,7 +110,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.arc(cx,cy,r,Math.PI,0);ctx.stroke();
   });
   setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-  ctx.fillStyle='#848484';ctx.fillText('v4.5.0',82,4);
+  ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
 }
 
 function drawButtons(d){
@@ -121,10 +123,18 @@ function drawButtons(d){
       if(d.temp_field===0) xLbl='BACK';
       else if(d.temp_field===5) xLbl='ON';
       yLbl=(d.temp_field===5)?'OFF':'-';
+    }else if(d.in_prof_sub){
+      const r=profileRow(d.prof_row,d.wp_count||0),w=r.w;
+      if(r.kind==='back'){xLbl='BACK';yLbl='';}
+      else if(r.kind==='enable'){xLbl='ON';yLbl='OFF';}
+      else if(r.kind==='add'){xLbl=(d.wp_count||0)<MAX_WP?'ADD':'';yLbl='';}
+      else if(w&&r.kind==='speed'){if(w[3]){xLbl='KEEP';yLbl='';}else if(w[1]<=1) yLbl='DEL';}
+      else if(w&&r.kind==='temp'){if(w[3]){xLbl='';yLbl='';}else if(w[2]===null){xLbl='SET';yLbl='';}else if(w[2]<=25) yLbl='--';}
     }else{
-      if(d.settings_field===3) xLbl='CAL';
-      else if(d.settings_field===4) xLbl='OPEN';
-      else if(d.settings_field===5){xLbl='YES';yLbl='NO';}
+      const f=d.settings_field;
+      if(f===4) xLbl='CAL';
+      else if(f===1||f===5) xLbl='OPEN';
+      else if(f===6){xLbl='YES';yLbl='NO';}
     }
     drawButtonBox(BTN_RIGHT_X,BTN_TOP_Y,xLbl,btn[2],2);
     drawButtonBox(BTN_RIGHT_X,BTN_BOT_Y,yLbl,btn[3],2);
@@ -150,7 +160,9 @@ function padEnd(v,n){return String(v).padEnd(n);}
 function drawRunScreen(d){
   const st=d.state||'IDLE';
   const col=STATE_COL[st]||C.GR;
-  const padded=st.padStart(Math.floor((16+st.length)/2)).padEnd(16);
+  let label=st;
+  if(d.profile_on&&d.wp_count>0&&(st==='PEELING'||st==='PAUSED'||st==='WAIT_TEMP')) label=st+' '+(d.wp_seg+1)+'/'+(d.wp_count+1);
+  const padded=label.padStart(Math.floor((16+label.length)/2)).padEnd(16);
   drawText(padded,4,STATE_Y,2,col,C.BK);  // 16 chars centred: (200-192)/2=4
 
   if(d.warning_active){
@@ -160,30 +172,18 @@ function drawRunScreen(d){
     drawText(pad(d.pos_um.toFixed(1),7),6+4*12,POS_Y,2,C.WH,C.BK);
     drawText('um      ',6+11*12,POS_Y,2,C.CY,C.BK);
   }
-  drawText('SET:'+pad(d.speed_set.toFixed(1),7)+'um/s',6,SETSPD_Y,2,C.CY,C.BK);
+  const setSpd=d.speed_active!==undefined?d.speed_active:d.speed_set;
+  drawText('SET:'+pad(setSpd.toFixed(1),7)+'um/s',6,SETSPD_Y,2,C.CY,C.BK);
   drawText('RUN:'+pad(d.speed_um.toFixed(1),7)+'um/s',6,RUNSPD_Y,2,C.WH,C.BK);
   drawText('ANG:'+pad(d.angle,7)+' deg',6,ANGLE_Y,2,C.CY,C.BK);
 
-  let endStr;
-  if(d.state==='PEELING'&&d.speed_set>0&&d.pos_um<d.dist_xa_um){
-    endStr='END:'+pad(((d.dist_xa_um-d.pos_um)/d.speed_set).toFixed(1),7)+' s  ';
-  }else{
-    endStr='END:     -- s  ';
+  // Time left for the whole peel (hh:mm:ss), summed over the remaining segments by the firmware
+  let endStr='END:  --:--:-- ';
+  if(d.time_left_s>=0){
+    const left=d.time_left_s,z=v=>String(v).padStart(2,'0');
+    endStr='END:'+pad(z(Math.floor(left/3600))+':'+z(Math.floor(left/60)%60)+':'+z(left%60),10)+' ';
   }
-  drawText(endStr,6,PEELT_Y,2,C.CY,C.BK);
-
-  let ts='--';
-  if(d.state==='PEELING'){
-    const ts_=Math.floor(d.peel_elapsed_ms/1000);
-    const sec=ts_%60,tot_m=Math.floor(ts_/60),mn=tot_m%60,hr=Math.floor(tot_m/60)%24,days=Math.floor(tot_m/1440);
-    if(days>=10) ts=days+'d '+pad(hr,2)+':'+pad(mn,2);
-    else if(days>=1) ts=days+'d '+pad(hr,2)+':'+pad(mn,2)+':'+pad(sec,2);
-    else if(hr>=1) ts=pad(hr,2)+':'+pad(mn,2)+':'+pad(sec,2);
-    else ts=pad(mn,2)+':'+pad(sec,2);
-  }
-  const lp=Math.floor((11-ts.length)/2);
-  const cb=ts.padStart(lp+ts.length).padEnd(11);
-  drawText('PLT:'+cb,6,TOEND_Y,2,C.CY,C.BK);
+  drawText(endStr,6,TOEND_Y,2,C.CY,C.BK);
 
   ctx.strokeStyle=C.CY;ctx.lineWidth=1;ctx.strokeRect(BAR_X,BAR_Y,BAR_W,BAR_H);
   let filled=0;
@@ -192,33 +192,81 @@ function drawRunScreen(d){
   }
   ctx.fillStyle=C.CY;ctx.fillRect(BAR_X+1,BAR_Y+1,filled,BAR_H-2);
   ctx.fillStyle=C.BK;ctx.fillRect(BAR_X+1+filled,BAR_Y+1,BAR_W-2-filled,BAR_H-2);
+
+  // Waypoint ticks above / below the bar
+  ctx.fillStyle=C.BK;ctx.fillRect(BAR_X,BAR_Y-4,BAR_W,4);ctx.fillRect(BAR_X,BAR_Y+BAR_H,BAR_W,4);
+  if(d.profile_on&&d.dist_xa_um>0){
+    ctx.fillStyle=C.YE;
+    for(const w of profile.wp){
+      if(w[0]<=0||w[0]>=d.dist_xa_um) continue;
+      const x=BAR_X+1+Math.floor((BAR_W-2)*w[0]/d.dist_xa_um);
+      ctx.fillRect(x,BAR_Y-4,1,4);ctx.fillRect(x,BAR_Y+BAR_H,1,4);
+    }
+  }
 }
 
-function drawSettingsField(d,idx,active){
-  ctx.fillStyle=C.BK;ctx.fillRect(0,fieldY[idx],LEFT_W,20);
-  let vbuf;
-  if(active){
-    drawText('>',6,fieldY[idx],2,C.YE,C.BK);
-    switch(idx){
-      case 1:vbuf='ANG: '+pad(d.angle,2)+' deg  ';break;
-      case 0:vbuf='SPD:'+d.speed_set.toFixed(1)+'um/s ';break;
-      case 2:vbuf='ST: '+d.start_pos_um.toFixed(0)+'um   ';break;
-      case 3:vbuf='CAL:press CAL';break;
-      case 4:vbuf='TEMP SETTINGS';break;
-      case 5:vbuf=d.wait_for_temp?'WAIT:YES     ':'WAIT:NO      ';break;
-    }
-    drawText(vbuf,22,fieldY[idx],2,C.YE,C.BK);
-  }else{
-    switch(idx){
-      case 1:vbuf='ANG: '+d.angle+' deg';break;
-      case 0:vbuf='SPD: '+d.speed_set.toFixed(1)+' um/s';break;
-      case 2:vbuf='START: '+d.start_pos_um.toFixed(0)+' um';break;
-      case 3:vbuf='CAL (press CAL)';break;
-      case 4:vbuf='TEMP (press OPEN)';break;
-      case 5:vbuf=d.wait_for_temp?'WAIT TEMP: YES':'WAIT TEMP: NO';break;
-    }
-    drawText(vbuf,16,fieldY[idx],1,C.GY,C.BK);
+function drawMenuRow(y,text,active,col){
+  ctx.fillStyle=C.BK;ctx.fillRect(0,y,LEFT_W,20);
+  if(active){drawText('>',6,y,2,C.YE,C.BK);drawText(text,22,y,2,col||C.YE,C.BK);}
+  else drawText(text,16,y,1,col||C.GY,C.BK);
+}
+
+// ▲ / ▼ at the right edge when rows are hidden above / below the 6-row window
+function drawScrollMarks(top,count){
+  ctx.fillStyle=C.BK;ctx.fillRect(189,fieldY[0]+2,10,7);ctx.fillRect(189,fieldY[5]+12,10,7);
+  ctx.fillStyle=C.CY;
+  if(top>0){ctx.beginPath();ctx.moveTo(190,fieldY[0]+8);ctx.lineTo(198,fieldY[0]+8);ctx.lineTo(194,fieldY[0]+2);ctx.closePath();ctx.fill();}
+  if(top+6<count){ctx.beginPath();ctx.moveTo(190,fieldY[5]+12);ctx.lineTo(198,fieldY[5]+12);ctx.lineTo(194,fieldY[5]+18);ctx.closePath();ctx.fill();}
+}
+
+function settingsFieldText(d,idx,active){
+  const n=d.wp_count||0,on=d.profile_on?'ON':'OFF';
+  if(active) switch(idx){
+    case 0:return 'SPD:'+d.speed_set.toFixed(1)+'um/s';
+    case 1:return 'PROF:'+n+'pt '+on;
+    case 2:return 'ANG: '+pad(d.angle,2)+' deg';
+    case 3:return 'ST: '+d.start_pos_um.toFixed(0)+'um';
+    case 4:return 'CAL:press CAL';
+    case 5:return 'TEMP SETTINGS';
+    case 6:return d.wait_for_temp?'WAIT:YES':'WAIT:NO';
   }
+  switch(idx){
+    case 0:return 'SPD: '+d.speed_set.toFixed(1)+' um/s';
+    case 1:return 'PROFILE: '+n+' pts '+on;
+    case 2:return 'ANG: '+d.angle+' deg';
+    case 3:return 'START: '+d.start_pos_um.toFixed(0)+' um';
+    case 4:return 'CAL (press CAL)';
+    case 5:return 'TEMP (press OPEN)';
+    case 6:return d.wait_for_temp?'WAIT TEMP: YES':'WAIT TEMP: NO';
+  }
+  return '';
+}
+
+// Profile sub-menu rows: BACK, ON/OFF, then AT / V / T per waypoint, then ADD
+function profileRow(row,n){
+  if(row===0) return {kind:'back'};
+  if(row===1) return {kind:'enable'};
+  if(row>=2+3*n) return {kind:'add'};
+  const i=Math.floor((row-2)/3);
+  return {kind:['pos','speed','temp'][(row-2)%3],i,w:profile.wp[i]};
+}
+
+function profileRowText(d,r,active){
+  switch(r.kind){
+    case 'back':return '< BACK';
+    case 'enable':return (active?'PROF: ':'PROFILE: ')+(d.profile_on?'ON':'OFF');
+    case 'add':return (d.wp_count||0)<MAX_WP?'+ ADD POINT':'MAX 32 PTS';
+  }
+  const w=r.w,n=r.i+1;
+  if(!w) return '';   // list not received yet
+  if(r.kind==='pos') return active?n+' AT:'+w[0].toFixed(0)+'um':'WP'+n+' AT: '+w[0].toFixed(0)+' um';
+  if(r.kind==='speed'){
+    if(w[3]) return active?n+' V: DEL':'WP'+n+' SPD: DELETE';
+    const v=w[1]>=1000?w[1].toFixed(0):w[1].toFixed(1);
+    return active?n+' V:'+v+'um/s':'WP'+n+' SPD: '+v+' um/s';
+  }
+  if(w[2]===null) return active?n+' T: --':'WP'+n+' TEMP: no change';
+  return active?n+' T:'+w[2].toFixed(1)+'C':'WP'+n+' TEMP: '+w[2].toFixed(1)+' C';
 }
 
 function drawTempSubField(d,idx,active){
@@ -258,10 +306,29 @@ function drawSettingsScreen(d){
     drawText('TEMP SET',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
     ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
     for(let i=0;i<6;i++) drawTempSubField(d,i,i===d.temp_field);
+  }else if(d.in_prof_sub){
+    drawText('PROFILE ',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
+    ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
+    const n=d.wp_count||0,count=3+3*n,top=d.prof_top||0;
+    for(let k=0;k<6;k++){
+      const row=top+k;
+      if(row>=count){ctx.fillStyle=C.BK;ctx.fillRect(0,fieldY[k],LEFT_W,20);continue;}
+      const r=profileRow(row,n),act=row===d.prof_row,marked=r.w&&r.w[3];
+      const col=marked?(act?C.RE:'#a04040'):(r.kind==='add'&&!act?C.CY:null);
+      drawMenuRow(fieldY[k],profileRowText(d,r,act),act,col);
+    }
+    drawScrollMarks(top,count);
+    ctx.fillStyle=C.BK;ctx.fillRect(0,190,LEFT_W,4);
+    drawText(padEnd(pad(n,2)+'/'+MAX_WP+' POINTS',22),6,194,1,C.CY,C.BK);
   }else{
     drawText('SETTINGS',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
     ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
-    for(let i=0;i<6;i++) drawSettingsField(d,i,i===d.settings_field);
+    const top=d.settings_top||0;
+    for(let k=0;k<6;k++){
+      const idx=top+k,act=idx===d.settings_field;
+      drawMenuRow(fieldY[k],settingsFieldText(d,idx,act),act);
+    }
+    drawScrollMarks(top,7);
     ctx.fillStyle=C.BK;ctx.fillRect(0,190,LEFT_W,4);
     if(d.dist_xa_steps>0){
       drawText(padEnd('X-A: '+d.dist_xa_um.toFixed(1)+' um',22),6,194,1,C.GR,C.BK);
@@ -336,10 +403,12 @@ function drawTempColumn(d){
 
 let lastInSettings=null;
 let lastInTempSub=null;
+let lastInProfSub=null;
 const serialBadge=document.getElementById('serial-badge');
 const logStatusEl=document.getElementById('log-status');
 
 function render(d){
+  if(d.type==='profile'){profile=d;return;}
   if(d.transport==='serial') serialBadge.style.display='inline';
 
   if(d.serial_lost){
@@ -359,10 +428,12 @@ function render(d){
   statusEl.firstChild.textContent='connected ';
   const inSettings=d.state==='SETTINGS';
   const inTempSub=!!d.in_temp_sub;
-  if(inSettings!==lastInSettings||inTempSub!==lastInTempSub){
+  const inProfSub=!!d.in_prof_sub;
+  if(inSettings!==lastInSettings||inTempSub!==lastInTempSub||inProfSub!==lastInProfSub){
     ctx.fillStyle=C.BK;ctx.fillRect(0,DIV_TOP_Y+1,LEFT_W,DIV_BOT_Y-DIV_TOP_Y-1);
     lastInSettings=inSettings;
     lastInTempSub=inTempSub;
+    lastInProfSub=inProfSub;
   }
   if(inSettings) drawSettingsScreen(d); else drawRunScreen(d);
   drawButtons(d);

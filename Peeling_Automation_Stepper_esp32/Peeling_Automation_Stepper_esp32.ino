@@ -2,8 +2,8 @@
 // Project   : Peeling Thin Sheet Using Stepper Motor — ESP32 Controller
 // File      : Peeling_Automation_Stepper_esp32.ino
 // Author    : Lior Segev
-// Version   : 4.4.1-esp32 
-// Date      : June 24, 2026
+// Version   : 4.6.0-esp32
+// Date      : November 25, 2026
 // =============================================================================
 //
 // OVERVIEW
@@ -56,13 +56,21 @@
 // -------------
 //   IDLE → [A, dist_xa>0] → MOVING_TO_START → [arrival+100ms] → PEELING
 //   IDLE → [A, dist_xa=0] → show warning "RUN CAL FIRST"
-//   IDLE → [B, pos=0]     → SETTINGS  (B navigates down: speed→angle→start→steps→CAL→IDLE+save)
+//   IDLE → [B, pos=0]     → SETTINGS  (B navigates down: speed→profile→angle→start→CAL→temp→wait→IDLE+save)
 //   IDLE → [B, pos>0]     → HOMING
 //   PEELING → [A or LIMIT_SW] → IDLE
 //   HOMING  → [LIMIT_SW]      → IDLE (pos := 0)
 //   SETTINGS/CAL field → [X] → CAL_HOMING → CAL_RUNNING → IDLE (saves dist_xa)
 //   Any moving state → [A]   → IDLE (abort)
 //   SETTINGS: A=up, B=down/exit+save, X=+/CAL, Y=-
+//   PEELING → [waypoint, WAIT TEMP on, temp off by >2 °C] → WAITING_FOR_TEMP → PEELING
+//
+// SPEED / TEMPERATURE PROFILE
+// ---------------------------
+//   Up to 32 waypoints {position µm from home, speed µm/s, heater °C or NAN}.
+//   From each waypoint on, the peel runs at that speed (step change, no ramp)
+//   and, if set, at that heater setpoint. SPD / TEMP apply before the first one.
+//   Edited in SETTINGS → PROFILE; stored in EEPROM with the other settings.
 //
 // SERIAL INTERFACE  (115200 baud)
 // --------------------------------
@@ -144,7 +152,7 @@
 #define RUNSPD_Y   96   //                    → ends 112
 #define ANGLE_Y   116   //                    → ends 132
 #define TOEND_Y   136   //                    → ends 152
-#define PEELT_Y   156   //                    → ends 172
+#define PEELT_Y   156   //                    → ends 172 (unused since PLT was removed)
 #define BAR_X       20
 #define BAR_Y     178   // 12 px bar → ends 190; bottom divider at 207
 #define BAR_W     168   // shortened to stay in left column (20 + 168 = 188 < 200)
@@ -195,11 +203,21 @@ TempField tempField        = TFIELD_BACK;
 int       prevTempFieldIdx = -1;   // -1 = first draw needed in temp sub-menu
 
 // ---- Persistent storage -----------------------------------------------------
-#define EEPROM_MAGIC  0x50454C36u   // "PEL6" — wait_for_temp setting added
+#define EEPROM_MAGIC     0x50454C37u   // "PEL7" — speed/temperature profile added
+#define EEPROM_MAGIC_V6  0x50454C36u   // "PEL6" — previous layout; its block is read into SettingsCore
 #define EEPROM_ADDR   0
-#define EEPROM_SIZE   128
+#define EEPROM_SIZE   512
 
-struct SavedSettings {
+#define MAX_WAYPOINTS 32
+
+struct Waypoint {
+  float pos_um;       // peel position measured from home (same scale as POS)
+  float speed_um_s;   // peel speed from this position on
+  float temp_c;       // heater setpoint from this position on; NAN = no change
+};
+
+// Layout must stay identical to the PEL6 SavedSettings so old blocks migrate.
+struct SettingsCore {
   uint32_t magic;
   int      angle_deg;
   float    speed_um_s;
@@ -212,6 +230,14 @@ struct SavedSettings {
   bool     tempControlActive;
   bool     waitForTemp;
 };
+
+struct SavedSettings {
+  SettingsCore core;
+  bool         profileEnabled;
+  uint8_t      wpCount;
+  Waypoint     waypoints[MAX_WAYPOINTS];
+};
+static_assert(sizeof(SavedSettings) <= EEPROM_SIZE, "SavedSettings exceeds EEPROM_SIZE");
 
 // ---- Application state ------------------------------------------------------
 enum AppState {
@@ -228,7 +254,8 @@ enum AppState {
 };
 AppState appState = IDLE;
 
-enum SettingsField { FIELD_SPEED, FIELD_ANGLE, FIELD_START, FIELD_CAL, FIELD_TEMP, FIELD_WAIT_TEMP };
+enum SettingsField { FIELD_SPEED, FIELD_PROFILE, FIELD_ANGLE, FIELD_START, FIELD_CAL, FIELD_TEMP, FIELD_WAIT_TEMP, FIELD_COUNT };
+int settingsTop = 0;   // first settings field shown in the 6-row window
 SettingsField settingsField = FIELD_SPEED;
 
 // ---- User-configurable values -----------------------------------------------
@@ -238,6 +265,23 @@ int     angle_deg      = 30;
 float   speed_um_s     = 1.0f;
 float   start_pos_um   = 0.0f;
 int32_t dist_xa_steps  = 0;          // calibrated X→A distance in steps (0 = uncalibrated)
+
+// ---- Speed / temperature profile --------------------------------------------
+Waypoint waypoints[MAX_WAYPOINTS];
+uint8_t  wpCount          = 0;
+bool     profileEnabled   = false;
+uint16_t wpRev            = 0;          // bumped on every profile edit → web clients get the new list
+bool     wpDeleteMark[MAX_WAYPOINTS] = {};  // marked in the sub-menu, removed on exit
+int      nextWp           = 0;          // index of the next waypoint ahead of the motor
+int32_t  nextWpSteps      = INT32_MAX;
+float    baseTempSetpoint = 0.0f;       // TEMP setpoint before the run; restored when it ends
+bool     profileRunActive = false;
+
+enum ProfileRowKind { PROW_BACK, PROW_ENABLE, PROW_POS, PROW_SPEED, PROW_TEMP, PROW_ADD };
+bool inProfileSubMenu = false;
+int  profileRow       = 0;    // 0 BACK, 1 ON/OFF, then POS/SPEED/TEMP per waypoint, last ADD
+int  profileTop       = 0;    // first row shown in the 6-row window
+int  prevProfileRow   = -1;   // -1 = first draw needed in profile sub-menu
 
 // ---- Motor state ------------------------------------------------------------
 bool motorEnabled = false;
@@ -332,39 +376,148 @@ uint32_t speedUmToMilliHz(float um_s) {
 
 
 // =============================================================================
+// Speed / temperature profile
+// =============================================================================
+bool profileActive() { return profileEnabled && wpCount > 0; }
+
+int32_t wpSteps(int i) { return umToSteps(waypoints[i].pos_um); }
+
+bool profileHasTemp() {
+  for (int i = 0; i < wpCount; i++) if (!isnan(waypoints[i].temp_c)) return true;
+  return false;
+}
+
+// Speed in effect at a motor position: the last waypoint at or before it, else SPD.
+float speedAtSteps(int32_t steps) {
+  float v = speed_um_s, best = -1.0f;
+  if (!profileActive()) return v;
+  for (int i = 0; i < wpCount; i++) {
+    if (wpSteps(i) <= steps && waypoints[i].pos_um >= best) {
+      best = waypoints[i].pos_um;
+      v    = waypoints[i].speed_um_s;
+    }
+  }
+  return v;
+}
+
+// Heater setpoint in effect at a motor position: the last waypoint with a temperature, else base.
+float tempAtSteps(int32_t steps, float base) {
+  float t = base, best = -1.0f;
+  if (!profileActive()) return t;
+  for (int i = 0; i < wpCount; i++) {
+    if (!isnan(waypoints[i].temp_c) && wpSteps(i) <= steps && waypoints[i].pos_um >= best) {
+      best = waypoints[i].pos_um;
+      t    = waypoints[i].temp_c;
+    }
+  }
+  return t;
+}
+
+// 0 = before the first waypoint (SPD), n = after waypoint n
+int segmentAtSteps(int32_t steps) {
+  int k = 0;
+  if (profileActive()) for (int i = 0; i < wpCount; i++) if (wpSteps(i) <= steps) k++;
+  return k;
+}
+
+// Time left for the whole peel, summed over the remaining segments (list is sorted).
+float timeToEndS(int32_t steps) {
+  if (steps >= dist_xa_steps) return 0.0f;
+  float p   = stepsToUm(steps);
+  float end = stepsToUm(dist_xa_steps);
+  float v   = speedAtSteps(steps);
+  float t   = 0.0f;
+  if (profileActive()) {
+    for (int i = 0; i < wpCount; i++) {
+      if (wpSteps(i) <= steps) continue;
+      float wp = waypoints[i].pos_um;
+      if (wp >= end) break;
+      t += (wp - p) / v;
+      p  = wp;
+      v  = waypoints[i].speed_um_s;
+    }
+  }
+  return t + (end - p) / v;
+}
+
+void armNextWaypoint(int32_t steps) {
+  nextWp = profileActive() ? 0 : wpCount;
+  while (nextWp < wpCount && wpSteps(nextWp) <= steps) nextWp++;
+  nextWpSteps = (nextWp < wpCount) ? wpSteps(nextWp) : INT32_MAX;
+}
+
+void endProfileRun() {
+  if (profileRunActive) {
+    tempSetpoint     = baseTempSetpoint;
+    profileRunActive = false;
+  }
+}
+
+// Drop waypoints marked for deletion and sort the rest by position.
+void compactProfile() {
+  int n = 0;
+  for (int i = 0; i < wpCount; i++) {
+    if (!wpDeleteMark[i]) waypoints[n++] = waypoints[i];
+    wpDeleteMark[i] = false;
+  }
+  wpCount = n;
+  for (int i = 1; i < wpCount; i++) {
+    Waypoint w = waypoints[i];
+    int j = i - 1;
+    while (j >= 0 && waypoints[j].pos_um > w.pos_um) { waypoints[j + 1] = waypoints[j]; j--; }
+    waypoints[j + 1] = w;
+  }
+  wpRev++;
+}
+
+
+// =============================================================================
 // EEPROM persistence
 // =============================================================================
 void loadPrefs() {
   EEPROM.begin(EEPROM_SIZE);
   SavedSettings s;
   EEPROM.get(EEPROM_ADDR, s);
-  if (s.magic == EEPROM_MAGIC) {
-    angle_deg          = s.angle_deg;
-    speed_um_s         = s.speed_um_s;
-    start_pos_um       = s.start_pos_um;
-    dist_xa_steps      = s.dist_xa_steps;
-    tempSetpoint       = s.tempSetpoint;
-    kp                 = s.kp;
-    ki                 = s.ki;
-    kd                 = s.kd;
-    tempControlActive  = false;  // always boot with control off — safety gate
-    waitForTemp        = s.waitForTemp;
+  if (s.core.magic != EEPROM_MAGIC && s.core.magic != EEPROM_MAGIC_V6) return;
+  angle_deg          = s.core.angle_deg;
+  speed_um_s         = s.core.speed_um_s;
+  start_pos_um       = s.core.start_pos_um;
+  dist_xa_steps      = s.core.dist_xa_steps;
+  tempSetpoint       = s.core.tempSetpoint;
+  kp                 = s.core.kp;
+  ki                 = s.core.ki;
+  kd                 = s.core.kd;
+  tempControlActive  = false;  // always boot with control off — safety gate
+  waitForTemp        = s.core.waitForTemp;
+  if (s.core.magic != EEPROM_MAGIC || s.wpCount > MAX_WAYPOINTS) return;  // PEL6: no profile yet
+  for (int i = 0; i < s.wpCount; i++) {
+    const Waypoint &w = s.waypoints[i];
+    bool ok = isfinite(w.pos_um) && w.pos_um >= 0.0f &&
+              isfinite(w.speed_um_s) && w.speed_um_s >= 1.0f && w.speed_um_s <= 5000.0f &&
+              (isnan(w.temp_c) || (w.temp_c >= 0.0f && w.temp_c <= 120.0f));
+    if (!ok) return;           // corrupt block — start with an empty profile
   }
+  profileEnabled = s.profileEnabled;
+  wpCount        = s.wpCount;
+  for (int i = 0; i < wpCount; i++) waypoints[i] = s.waypoints[i];
 }
 
 void saveAll() {
-  SavedSettings s;
-  s.magic             = EEPROM_MAGIC;
-  s.angle_deg         = angle_deg;
-  s.speed_um_s        = speed_um_s;
-  s.start_pos_um      = start_pos_um;
-  s.dist_xa_steps     = dist_xa_steps;
-  s.tempSetpoint      = tempSetpoint;
-  s.kp                = kp;
-  s.ki                = ki;
-  s.kd                = kd;
-  s.tempControlActive = tempControlActive;
-  s.waitForTemp       = waitForTemp;
+  SavedSettings s = {};
+  s.core.magic             = EEPROM_MAGIC;
+  s.core.angle_deg         = angle_deg;
+  s.core.speed_um_s        = speed_um_s;
+  s.core.start_pos_um      = start_pos_um;
+  s.core.dist_xa_steps     = dist_xa_steps;
+  s.core.tempSetpoint      = tempSetpoint;
+  s.core.kp                = kp;
+  s.core.ki                = ki;
+  s.core.kd                = kd;
+  s.core.tempControlActive = tempControlActive;
+  s.core.waitForTemp       = waitForTemp;
+  s.profileEnabled         = profileEnabled;
+  s.wpCount                = wpCount;
+  for (int i = 0; i < wpCount; i++) s.waypoints[i] = waypoints[i];
   EEPROM.put(EEPROM_ADDR, s);
   EEPROM.commit();
 }
@@ -401,6 +554,8 @@ const DIV_TOP_Y=33,DIV_BOT_Y=207;
 const STATE_Y=36,POS_Y=56,SETSPD_Y=76,RUNSPD_Y=96,ANGLE_Y=116,TOEND_Y=136,PEELT_Y=156;
 const BAR_X=20,BAR_Y=178,BAR_W=168,BAR_H=12;
 const fieldY=[60,82,104,126,148,170];
+const MAX_WP=32;
+let profile={rev:-1,on:false,wp:[]};  // waypoint list [pos_um,speed,temp|null,marked], sent apart from the heartbeat
 const tempFieldY=[60,82,104,126,148,170];
 const TCOL_X=200,TCOL_W=120;
 const TBAR_X=209,TBAR_W=40,TBAR_TOP=46,TBAR_BOT=220,TBAR_H=TBAR_BOT-TBAR_TOP;
@@ -472,7 +627,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.moveTo(cx-7,cy-11);ctx.lineTo(cx+7,cy-1);ctx.stroke();
     ctx.beginPath();ctx.moveTo(cx+7,cy-11);ctx.lineTo(cx-7,cy-1);ctx.stroke();
     setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-    ctx.fillStyle='#848484';ctx.fillText('v4.5.0',82,4);
+    ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
     return;
   }
   // dot
@@ -487,7 +642,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.arc(cx,cy,r,Math.PI,0);ctx.stroke();
   });
   setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-  ctx.fillStyle='#848484';ctx.fillText('v4.5.0',82,4);
+  ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
 }
 
 function drawButtons(d){
@@ -500,10 +655,18 @@ function drawButtons(d){
       if(d.temp_field===0) xLbl='BACK';
       else if(d.temp_field===5) xLbl='ON';
       yLbl=(d.temp_field===5)?'OFF':'-';
+    }else if(d.in_prof_sub){
+      const r=profileRow(d.prof_row,d.wp_count||0),w=r.w;
+      if(r.kind==='back'){xLbl='BACK';yLbl='';}
+      else if(r.kind==='enable'){xLbl='ON';yLbl='OFF';}
+      else if(r.kind==='add'){xLbl=(d.wp_count||0)<MAX_WP?'ADD':'';yLbl='';}
+      else if(w&&r.kind==='speed'){if(w[3]){xLbl='KEEP';yLbl='';}else if(w[1]<=1) yLbl='DEL';}
+      else if(w&&r.kind==='temp'){if(w[3]){xLbl='';yLbl='';}else if(w[2]===null){xLbl='SET';yLbl='';}else if(w[2]<=25) yLbl='--';}
     }else{
-      if(d.settings_field===3) xLbl='CAL';
-      else if(d.settings_field===4) xLbl='OPEN';
-      else if(d.settings_field===5){xLbl='YES';yLbl='NO';}
+      const f=d.settings_field;
+      if(f===4) xLbl='CAL';
+      else if(f===1||f===5) xLbl='OPEN';
+      else if(f===6){xLbl='YES';yLbl='NO';}
     }
     drawButtonBox(BTN_RIGHT_X,BTN_TOP_Y,xLbl,btn[2],2);
     drawButtonBox(BTN_RIGHT_X,BTN_BOT_Y,yLbl,btn[3],2);
@@ -529,7 +692,9 @@ function padEnd(v,n){return String(v).padEnd(n);}
 function drawRunScreen(d){
   const st=d.state||'IDLE';
   const col=STATE_COL[st]||C.GR;
-  const padded=st.padStart(Math.floor((16+st.length)/2)).padEnd(16);
+  let label=st;
+  if(d.profile_on&&d.wp_count>0&&(st==='PEELING'||st==='PAUSED'||st==='WAIT_TEMP')) label=st+' '+(d.wp_seg+1)+'/'+(d.wp_count+1);
+  const padded=label.padStart(Math.floor((16+label.length)/2)).padEnd(16);
   drawText(padded,4,STATE_Y,2,col,C.BK);  // 16 chars centred: (200-192)/2=4
 
   if(d.warning_active){
@@ -539,30 +704,18 @@ function drawRunScreen(d){
     drawText(pad(d.pos_um.toFixed(1),7),6+4*12,POS_Y,2,C.WH,C.BK);
     drawText('um      ',6+11*12,POS_Y,2,C.CY,C.BK);
   }
-  drawText('SET:'+pad(d.speed_set.toFixed(1),7)+'um/s',6,SETSPD_Y,2,C.CY,C.BK);
+  const setSpd=d.speed_active!==undefined?d.speed_active:d.speed_set;
+  drawText('SET:'+pad(setSpd.toFixed(1),7)+'um/s',6,SETSPD_Y,2,C.CY,C.BK);
   drawText('RUN:'+pad(d.speed_um.toFixed(1),7)+'um/s',6,RUNSPD_Y,2,C.WH,C.BK);
   drawText('ANG:'+pad(d.angle,7)+' deg',6,ANGLE_Y,2,C.CY,C.BK);
 
-  let endStr;
-  if(d.state==='PEELING'&&d.speed_set>0&&d.pos_um<d.dist_xa_um){
-    endStr='END:'+pad(((d.dist_xa_um-d.pos_um)/d.speed_set).toFixed(1),7)+' s  ';
-  } else {
-    endStr='END:     -- s  ';
+  // Time left for the whole peel (hh:mm:ss), summed over the remaining segments by the firmware
+  let endStr='END:  --:--:-- ';
+  if(d.time_left_s>=0){
+    const left=d.time_left_s,z=v=>String(v).padStart(2,'0');
+    endStr='END:'+pad(z(Math.floor(left/3600))+':'+z(Math.floor(left/60)%60)+':'+z(left%60),10)+' ';
   }
-  drawText(endStr,6,PEELT_Y,2,C.CY,C.BK);
-
-  let ts='--';
-  if(d.state==='PEELING'){
-    const ts_=Math.floor(d.peel_elapsed_ms/1000);
-    const sec=ts_%60,tot_m=Math.floor(ts_/60),mn=tot_m%60,hr=Math.floor(tot_m/60)%24,days=Math.floor(tot_m/1440);
-    if(days>=10) ts=days+'d '+pad(hr,2)+':'+pad(mn,2);
-    else if(days>=1) ts=days+'d '+pad(hr,2)+':'+pad(mn,2)+':'+pad(sec,2);
-    else if(hr>=1) ts=pad(hr,2)+':'+pad(mn,2)+':'+pad(sec,2);
-    else ts=pad(mn,2)+':'+pad(sec,2);
-  }
-  const lp=Math.floor((11-ts.length)/2);
-  const cb=ts.padStart(lp+ts.length).padEnd(11);
-  drawText('PLT:'+cb,6,TOEND_Y,2,C.CY,C.BK);
+  drawText(endStr,6,TOEND_Y,2,C.CY,C.BK);
 
   ctx.strokeStyle=C.CY;ctx.lineWidth=1;ctx.strokeRect(BAR_X,BAR_Y,BAR_W,BAR_H);
   let filled=0;
@@ -572,33 +725,81 @@ function drawRunScreen(d){
   ctx.fillStyle=C.CY;ctx.fillRect(BAR_X+1,BAR_Y+1,filled,BAR_H-2);
   ctx.fillStyle=C.BK;ctx.fillRect(BAR_X+1+filled,BAR_Y+1,BAR_W-2-filled,BAR_H-2);
 
+  // Waypoint ticks above / below the bar
+  ctx.fillStyle=C.BK;ctx.fillRect(BAR_X,BAR_Y-4,BAR_W,4);ctx.fillRect(BAR_X,BAR_Y+BAR_H,BAR_W,4);
+  if(d.profile_on&&d.dist_xa_um>0){
+    ctx.fillStyle=C.YE;
+    for(const w of profile.wp){
+      if(w[0]<=0||w[0]>=d.dist_xa_um) continue;
+      const x=BAR_X+1+Math.floor((BAR_W-2)*w[0]/d.dist_xa_um);
+      ctx.fillRect(x,BAR_Y-4,1,4);ctx.fillRect(x,BAR_Y+BAR_H,1,4);
+    }
+  }
+
 }
 
-function drawSettingsField(d,idx,active){
-  ctx.fillStyle=C.BK;ctx.fillRect(0,fieldY[idx],LEFT_W,20);
-  let vbuf;
-  if(active){
-    drawText('>',6,fieldY[idx],2,C.YE,C.BK);
-    switch(idx){
-      case 1:vbuf='ANG: '+pad(d.angle,2)+' deg  ';break;
-      case 0:vbuf='SPD:'+d.speed_set.toFixed(1)+'um/s ';break;
-      case 2:vbuf='ST: '+d.start_pos_um.toFixed(0)+'um   ';break;
-      case 3:vbuf='CAL:press CAL';break;
-      case 4:vbuf='TEMP SETTINGS';break;
-      case 5:vbuf=d.wait_for_temp?'WAIT:YES     ':'WAIT:NO      ';break;
-    }
-    drawText(vbuf,22,fieldY[idx],2,C.YE,C.BK);
-  }else{
-    switch(idx){
-      case 1:vbuf='ANG: '+d.angle+' deg';break;
-      case 0:vbuf='SPD: '+d.speed_set.toFixed(1)+' um/s';break;
-      case 2:vbuf='START: '+d.start_pos_um.toFixed(0)+' um';break;
-      case 3:vbuf='CAL (press CAL)';break;
-      case 4:vbuf='TEMP (press OPEN)';break;
-      case 5:vbuf=d.wait_for_temp?'WAIT TEMP: YES':'WAIT TEMP: NO';break;
-    }
-    drawText(vbuf,16,fieldY[idx],1,C.GY,C.BK);
+function drawMenuRow(y,text,active,col){
+  ctx.fillStyle=C.BK;ctx.fillRect(0,y,LEFT_W,20);
+  if(active){drawText('>',6,y,2,C.YE,C.BK);drawText(text,22,y,2,col||C.YE,C.BK);}
+  else drawText(text,16,y,1,col||C.GY,C.BK);
+}
+
+// ▲ / ▼ at the right edge when rows are hidden above / below the 6-row window
+function drawScrollMarks(top,count){
+  ctx.fillStyle=C.BK;ctx.fillRect(189,fieldY[0]+2,10,7);ctx.fillRect(189,fieldY[5]+12,10,7);
+  ctx.fillStyle=C.CY;
+  if(top>0){ctx.beginPath();ctx.moveTo(190,fieldY[0]+8);ctx.lineTo(198,fieldY[0]+8);ctx.lineTo(194,fieldY[0]+2);ctx.closePath();ctx.fill();}
+  if(top+6<count){ctx.beginPath();ctx.moveTo(190,fieldY[5]+12);ctx.lineTo(198,fieldY[5]+12);ctx.lineTo(194,fieldY[5]+18);ctx.closePath();ctx.fill();}
+}
+
+function settingsFieldText(d,idx,active){
+  const n=d.wp_count||0,on=d.profile_on?'ON':'OFF';
+  if(active) switch(idx){
+    case 0:return 'SPD:'+d.speed_set.toFixed(1)+'um/s';
+    case 1:return 'PROF:'+n+'pt '+on;
+    case 2:return 'ANG: '+pad(d.angle,2)+' deg';
+    case 3:return 'ST: '+d.start_pos_um.toFixed(0)+'um';
+    case 4:return 'CAL:press CAL';
+    case 5:return 'TEMP SETTINGS';
+    case 6:return d.wait_for_temp?'WAIT:YES':'WAIT:NO';
   }
+  switch(idx){
+    case 0:return 'SPD: '+d.speed_set.toFixed(1)+' um/s';
+    case 1:return 'PROFILE: '+n+' pts '+on;
+    case 2:return 'ANG: '+d.angle+' deg';
+    case 3:return 'START: '+d.start_pos_um.toFixed(0)+' um';
+    case 4:return 'CAL (press CAL)';
+    case 5:return 'TEMP (press OPEN)';
+    case 6:return d.wait_for_temp?'WAIT TEMP: YES':'WAIT TEMP: NO';
+  }
+  return '';
+}
+
+// Profile sub-menu rows: BACK, ON/OFF, then AT / V / T per waypoint, then ADD
+function profileRow(row,n){
+  if(row===0) return {kind:'back'};
+  if(row===1) return {kind:'enable'};
+  if(row>=2+3*n) return {kind:'add'};
+  const i=Math.floor((row-2)/3);
+  return {kind:['pos','speed','temp'][(row-2)%3],i,w:profile.wp[i]};
+}
+
+function profileRowText(d,r,active){
+  switch(r.kind){
+    case 'back':return '< BACK';
+    case 'enable':return (active?'PROF: ':'PROFILE: ')+(d.profile_on?'ON':'OFF');
+    case 'add':return (d.wp_count||0)<MAX_WP?'+ ADD POINT':'MAX 32 PTS';
+  }
+  const w=r.w,n=r.i+1;
+  if(!w) return '';   // list not received yet
+  if(r.kind==='pos') return active?n+' AT:'+w[0].toFixed(0)+'um':'WP'+n+' AT: '+w[0].toFixed(0)+' um';
+  if(r.kind==='speed'){
+    if(w[3]) return active?n+' V: DEL':'WP'+n+' SPD: DELETE';
+    const v=w[1]>=1000?w[1].toFixed(0):w[1].toFixed(1);
+    return active?n+' V:'+v+'um/s':'WP'+n+' SPD: '+v+' um/s';
+  }
+  if(w[2]===null) return active?n+' T: --':'WP'+n+' TEMP: no change';
+  return active?n+' T:'+w[2].toFixed(1)+'C':'WP'+n+' TEMP: '+w[2].toFixed(1)+' C';
 }
 
 function drawTempSubField(d,idx,active){
@@ -638,10 +839,29 @@ function drawSettingsScreen(d){
     drawText('TEMP SET',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
     ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
     for(let i=0;i<6;i++) drawTempSubField(d,i,i===d.temp_field);
+  }else if(d.in_prof_sub){
+    drawText('PROFILE ',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
+    ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
+    const n=d.wp_count||0,count=3+3*n,top=d.prof_top||0;
+    for(let k=0;k<6;k++){
+      const row=top+k;
+      if(row>=count){ctx.fillStyle=C.BK;ctx.fillRect(0,fieldY[k],LEFT_W,20);continue;}
+      const r=profileRow(row,n),act=row===d.prof_row,marked=r.w&&r.w[3];
+      const col=marked?(act?C.RE:'#a04040'):(r.kind==='add'&&!act?C.CY:null);
+      drawMenuRow(fieldY[k],profileRowText(d,r,act),act,col);
+    }
+    drawScrollMarks(top,count);
+    ctx.fillStyle=C.BK;ctx.fillRect(0,190,LEFT_W,4);
+    drawText(padEnd(pad(n,2)+'/'+MAX_WP+' POINTS',22),6,194,1,C.CY,C.BK);
   }else{
     drawText('SETTINGS',Math.floor((LEFT_W-8*12)/2),STATE_Y,2,C.WH,C.BK);
     ctx.fillStyle=C.BK;ctx.fillRect(0,54,LEFT_W,6);
-    for(let i=0;i<6;i++) drawSettingsField(d,i,i===d.settings_field);
+    const top=d.settings_top||0;
+    for(let k=0;k<6;k++){
+      const idx=top+k,act=idx===d.settings_field;
+      drawMenuRow(fieldY[k],settingsFieldText(d,idx,act),act);
+    }
+    drawScrollMarks(top,7);
     ctx.fillStyle=C.BK;ctx.fillRect(0,190,LEFT_W,4);
     if(d.dist_xa_steps>0){
       drawText(padEnd('X-A: '+d.dist_xa_um.toFixed(1)+' um',22),6,194,1,C.GR,C.BK);
@@ -716,10 +936,12 @@ function drawTempColumn(d){
 
 let lastInSettings=null;
 let lastInTempSub=null;
+let lastInProfSub=null;
 const serialBadge=document.getElementById('serial-badge');
 const logStatusEl=document.getElementById('log-status');
 
 function render(d){
+  if(d.type==='profile'){profile=d;return;}
   if(d.transport==='serial') serialBadge.style.display='inline';
 
   if(d.serial_lost){
@@ -739,10 +961,12 @@ function render(d){
   statusEl.firstChild.textContent='connected ';
   const inSettings=d.state==='SETTINGS';
   const inTempSub=!!d.in_temp_sub;
-  if(inSettings!==lastInSettings||inTempSub!==lastInTempSub){
+  const inProfSub=!!d.in_prof_sub;
+  if(inSettings!==lastInSettings||inTempSub!==lastInTempSub||inProfSub!==lastInProfSub){
     ctx.fillStyle=C.BK;ctx.fillRect(0,DIV_TOP_Y+1,LEFT_W,DIV_BOT_Y-DIV_TOP_Y-1);
     lastInSettings=inSettings;
     lastInTempSub=inTempSub;
+    lastInProfSub=inProfSub;
   }
   if(inSettings) drawSettingsScreen(d); else drawRunScreen(d);
   drawButtons(d);
@@ -847,11 +1071,84 @@ void doIncrement(int dir, bool fast) {
                                0.0f, maxStart);
       break;
     }
+    case FIELD_PROFILE:
     case FIELD_CAL:
     case FIELD_TEMP:
     case FIELD_WAIT_TEMP:
+    case FIELD_COUNT:
       break;
   }
+  settingsDirty = true;
+}
+
+int profileRowCount() { return 3 + 3 * wpCount; }   // BACK, ON/OFF, 3 rows per waypoint, ADD
+
+ProfileRowKind profileRowKind(int row, int *wp) {
+  *wp = -1;
+  if (row == 0) return PROW_BACK;
+  if (row == 1) return PROW_ENABLE;
+  if (row >= profileRowCount() - 1) return PROW_ADD;
+  *wp = (row - 2) / 3;
+  return (ProfileRowKind)(PROW_POS + (row - 2) % 3);
+}
+
+// Heater setpoint a waypoint inherits: the closest earlier waypoint with a temperature, else TEMP.
+float tempBeforeWaypoint(int i) {
+  float t = tempSetpoint, best = -1.0f;
+  for (int j = 0; j < wpCount; j++) {
+    if (j == i || wpDeleteMark[j] || isnan(waypoints[j].temp_c)) continue;
+    if (waypoints[j].pos_um <= waypoints[i].pos_um && waypoints[j].pos_um >= best) {
+      best = waypoints[j].pos_um;
+      t    = waypoints[j].temp_c;
+    }
+  }
+  return t;
+}
+
+// held = long press / repeat: never marks DEL or clears a temperature, so a hold can't do it by accident
+void doProfileIncrement(int dir, bool fast, bool held) {
+  int i;
+  ProfileRowKind kind = profileRowKind(profileRow, &i);
+  if (i < 0 || wpDeleteMark[i]) return;
+  Waypoint &w = waypoints[i];
+  float maxPos = (dist_xa_steps > 0) ? stepsToUm(dist_xa_steps) : 1e6f;
+  switch (kind) {
+    case PROW_POS:
+      w.pos_um = constrain(w.pos_um + (float)dir * (fast ? 100.0f : 10.0f), 0.0f, maxPos);
+      break;
+    case PROW_SPEED:
+      if (dir < 0 && w.speed_um_s <= 1.0f && !held) { wpDeleteMark[i] = true; break; }
+      w.speed_um_s = constrain(w.speed_um_s + (float)dir * (fast ? 10.0f : 1.0f), 1.0f, 5000.0f);
+      break;
+    case PROW_TEMP:
+      if (isnan(w.temp_c)) {
+        if (dir > 0 && !held) w.temp_c = tempBeforeWaypoint(i);
+        break;
+      }
+      if (dir < 0 && w.temp_c <= 25.0f && !held) { w.temp_c = NAN; break; }
+      w.temp_c = constrain(w.temp_c + (float)dir * (fast ? 5.0f : 1.0f), 25.0f, 120.0f);
+      break;
+    default:
+      return;
+  }
+  wpRev++;
+  settingsDirty = true;
+}
+
+void addWaypoint() {
+  if (wpCount >= MAX_WAYPOINTS) return;
+  int last = -1;
+  for (int i = 0; i < wpCount; i++)
+    if (!wpDeleteMark[i] && (last < 0 || waypoints[i].pos_um > waypoints[last].pos_um)) last = i;
+  float maxPos = (dist_xa_steps > 0) ? stepsToUm(dist_xa_steps) : 1e6f;
+  Waypoint w;
+  w.pos_um     = fminf(maxPos, (last >= 0 ? waypoints[last].pos_um : start_pos_um) + 1000.0f);
+  w.speed_um_s = (last >= 0) ? waypoints[last].speed_um_s : speed_um_s;
+  w.temp_c     = NAN;
+  wpDeleteMark[wpCount] = false;
+  waypoints[wpCount++]  = w;
+  profileRow = 2 + 3 * (wpCount - 1);   // cursor on the new point's AT row
+  wpRev++;
   settingsDirty = true;
 }
 
@@ -892,6 +1189,32 @@ void exitTempSubMenu() {
   settingsDirty        = true;
 }
 
+void enterProfileSubMenu() {
+  inProfileSubMenu = true;
+  profileRow       = 0;
+  profileTop       = 0;
+  prevProfileRow   = -1;
+  clearContent();
+  settingsDirty    = true;
+}
+
+void exitProfileSubMenu() {
+  compactProfile();
+  inProfileSubMenu     = false;
+  prevSettingsFieldIdx = -1;  // force full main-settings redraw
+  clearContent();
+  settingsDirty        = true;
+}
+
+void cycleProfileRow() {
+  if (profileRow >= profileRowCount() - 1) {
+    exitProfileSubMenu();
+    return;
+  }
+  profileRow++;
+  settingsDirty = true;
+}
+
 void cycleTempField() {
   switch (tempField) {
     case TFIELD_BACK:      tempField = TFIELD_SETPOINT;  break;
@@ -930,6 +1253,7 @@ void abortAndIdle() {
   }
   disableMotor();
   startPeelAt = 0;
+  endProfileRun();
   if (tempCtrlAutoEnabled) {
     tempControlActive   = false;
     heaterDuty          = 0;
@@ -951,14 +1275,17 @@ void pauseAndWait() {
 
 void resumePeeling() {
   enableMotor();  // includes delay(500) for ENA- timing
-  stepper->setSpeedInMilliHz(speedUmToMilliHz(speed_um_s));
+  int32_t pos = stepper->getCurrentPosition();
+  stepper->setSpeedInMilliHz(speedUmToMilliHz(speedAtSteps(pos)));
   stepper->moveTo(dist_xa_steps);
+  armNextWaypoint(pos);
   peel_start_ms = millis();
   appState = PEELING;
 }
 
 void startMoveToStart() {
-  if (waitForTemp && !tempControlActive) {
+  bool profileTemp = profileActive() && profileHasTemp();
+  if ((waitForTemp || profileTemp) && !tempControlActive) {
     pidIntegral         = 0.0f;
     pidLastError        = 0.0f;
     pidFilteredDeriv    = 0.0f;
@@ -968,6 +1295,10 @@ void startMoveToStart() {
   } else {
     tempCtrlAutoEnabled = false;
   }
+  baseTempSetpoint = tempSetpoint;
+  profileRunActive = true;
+  tempSetpoint     = tempAtSteps(umToSteps(start_pos_um), baseTempSetpoint);
+  peel_start_ms    = 0;   // 0 = not started; startPeeling() arms it once
   appState = MOVING_TO_START;
   enableMotor();
   stepper->setSpeedInHz(calSpeedHz() + 1); // Force FastAccelStepper ramp update
@@ -977,10 +1308,12 @@ void startMoveToStart() {
 }
 
 void startPeeling() {
-  // Motor stays enabled from startMoveToStart — no re-enable needed.
-  stepper->setSpeedInMilliHz(speedUmToMilliHz(speed_um_s));
+  // Motor stays enabled from startMoveToStart (or a waypoint temperature hold) — no re-enable needed.
+  int32_t pos = stepper->getCurrentPosition();
+  stepper->setSpeedInMilliHz(speedUmToMilliHz(speedAtSteps(pos)));
   stepper->moveTo(dist_xa_steps);
-  peel_start_ms = millis();
+  armNextWaypoint(pos);
+  if (peel_start_ms == 0) peel_start_ms = millis();  // keep the timer across temperature holds
   appState = PEELING;
 }
 
@@ -1018,12 +1351,14 @@ void startCal() {
 
 void cycleSettingsField() {
   switch (settingsField) {
-    case FIELD_SPEED:     settingsField = FIELD_ANGLE;     break;
+    case FIELD_SPEED:     settingsField = FIELD_PROFILE;   break;
+    case FIELD_PROFILE:   settingsField = FIELD_ANGLE;     break;
     case FIELD_ANGLE:     settingsField = FIELD_START;     break;
     case FIELD_START:     settingsField = FIELD_CAL;       break;
     case FIELD_CAL:       settingsField = FIELD_TEMP;      break;
     case FIELD_TEMP:      settingsField = FIELD_WAIT_TEMP; break;
     case FIELD_WAIT_TEMP:
+    case FIELD_COUNT:
       saveSettings();
       appState = IDLE;
       return;
@@ -1048,6 +1383,7 @@ void onButtonPress(int idx) {
         if (hasHomed) {
           appState            = SETTINGS;
           settingsField       = FIELD_SPEED;
+          settingsTop         = 0;
           settingsDirty       = true;
           justEnteredSettings = true;
         } else {
@@ -1095,10 +1431,34 @@ void onButtonPress(int idx) {
             doTempIncrement(-1, false);
           }
         }
+      } else if (inProfileSubMenu) {
+        int wp;
+        ProfileRowKind kind = profileRowKind(profileRow, &wp);
+        if (idx == IDX_A) {
+          if (profileRow > 0) profileRow--;
+          settingsDirty = true;
+        } else if (idx == IDX_X) {
+          switch (kind) {
+            case PROW_BACK:   exitProfileSubMenu();                  break;
+            case PROW_ENABLE: profileEnabled = true; wpRev++;        break;
+            case PROW_ADD:    addWaypoint();                         break;
+            case PROW_SPEED:
+              if (wpDeleteMark[wp]) { wpDeleteMark[wp] = false; wpRev++; }   // KEEP
+              else doProfileIncrement(+1, false, false);
+              break;
+            default:          doProfileIncrement(+1, false, false);  break;
+          }
+          settingsDirty = true;
+        } else if (idx == IDX_Y) {
+          if (kind == PROW_ENABLE) { profileEnabled = false; wpRev++; }
+          else doProfileIncrement(-1, false, false);
+          settingsDirty = true;
+        }
       } else {
         if (idx == IDX_A) {          // A = navigate up
           switch (settingsField) {
-            case FIELD_ANGLE:     settingsField = FIELD_SPEED;     break;
+            case FIELD_PROFILE:   settingsField = FIELD_SPEED;     break;
+            case FIELD_ANGLE:     settingsField = FIELD_PROFILE;   break;
             case FIELD_START:     settingsField = FIELD_ANGLE;     break;
             case FIELD_CAL:       settingsField = FIELD_START;     break;
             case FIELD_TEMP:      settingsField = FIELD_CAL;       break;
@@ -1111,6 +1471,8 @@ void onButtonPress(int idx) {
             startCal();
           } else if (settingsField == FIELD_TEMP) {
             enterTempSubMenu();
+          } else if (settingsField == FIELD_PROFILE) {
+            enterProfileSubMenu();
           } else if (settingsField == FIELD_WAIT_TEMP) {
             waitForTemp   = true;
             settingsDirty = true;
@@ -1121,7 +1483,7 @@ void onButtonPress(int idx) {
           if (settingsField == FIELD_WAIT_TEMP) {
             waitForTemp   = false;
             settingsDirty = true;
-          } else if (settingsField != FIELD_CAL && settingsField != FIELD_TEMP) {
+          } else if (settingsField != FIELD_CAL && settingsField != FIELD_TEMP && settingsField != FIELD_PROFILE) {
             doIncrement(-1, false);
           }
         }
@@ -1129,9 +1491,15 @@ void onButtonPress(int idx) {
       // B: handled in onButtonRelease (navigate down / exit+save)
       break;
 
+    case WAITING_FOR_TEMP:
+      if (idx == IDX_A && peel_start_ms != 0) {   // holding at a waypoint mid-peel: pause, don't discard
+        pauseAndWait();
+        updateButtons();
+        break;
+      }
+      // fall through — still at START before the peel began: full abort
     case MOVING:
     case MOVING_TO_START:
-    case WAITING_FOR_TEMP:
     case HOMING:
     case CAL_HOMING:
     case CAL_RUNNING:
@@ -1167,6 +1535,8 @@ void onButtonRelease(int idx) {
       justEnteredSettings = false;  // swallow the release that opened settings
     } else if (inTempSubMenu) {
       cycleTempField();
+    } else if (inProfileSubMenu) {
+      cycleProfileRow();
     } else {
       cycleSettingsField();
     }
@@ -1179,8 +1549,12 @@ void onButtonLong(int idx) {
     if (tempField == TFIELD_BACK || tempField == TFIELD_STARTSTOP) return;
     if (idx == IDX_X) doTempIncrement(+1, false);
     else if (idx == IDX_Y) doTempIncrement(-1, false);
+  } else if (inProfileSubMenu) {
+    if (idx == IDX_X) doProfileIncrement(+1, false, true);
+    else if (idx == IDX_Y) doProfileIncrement(-1, false, true);
   } else {
-    if (settingsField == FIELD_CAL || settingsField == FIELD_TEMP || settingsField == FIELD_WAIT_TEMP) return;
+    if (settingsField == FIELD_CAL || settingsField == FIELD_TEMP || settingsField == FIELD_WAIT_TEMP ||
+        settingsField == FIELD_PROFILE) return;
     if (idx == IDX_X) doIncrement(+1, false);
     else if (idx == IDX_Y) doIncrement(-1, false);
   }
@@ -1192,8 +1566,12 @@ void onButtonRepeat(int idx) {
     if (tempField == TFIELD_BACK || tempField == TFIELD_STARTSTOP) return;
     if (idx == IDX_X) doTempIncrement(+1, true);
     else if (idx == IDX_Y) doTempIncrement(-1, true);
+  } else if (inProfileSubMenu) {
+    if (idx == IDX_X) doProfileIncrement(+1, true, true);
+    else if (idx == IDX_Y) doProfileIncrement(-1, true, true);
   } else {
-    if (settingsField == FIELD_CAL || settingsField == FIELD_TEMP || settingsField == FIELD_WAIT_TEMP) return;
+    if (settingsField == FIELD_CAL || settingsField == FIELD_TEMP || settingsField == FIELD_WAIT_TEMP ||
+        settingsField == FIELD_PROFILE) return;
     if (idx == IDX_X) doIncrement(+1, true);
     else if (idx == IDX_Y) doIncrement(-1, true);
   }
@@ -1229,9 +1607,29 @@ void updateButtons() {
       else if (tempField == TFIELD_STARTSTOP) xLbl = "ON";
       else                                    xLbl = "+";
       yLbl = (tempField == TFIELD_STARTSTOP) ? "OFF" : "-";
+    } else if (inProfileSubMenu) {
+      int wp;
+      xLbl = "+";
+      yLbl = "-";
+      switch (profileRowKind(profileRow, &wp)) {
+        case PROW_BACK:   xLbl = "BACK"; yLbl = "";    break;
+        case PROW_ENABLE: xLbl = "ON";   yLbl = "OFF"; break;
+        case PROW_ADD:    xLbl = (wpCount < MAX_WAYPOINTS) ? "ADD" : ""; yLbl = ""; break;
+        case PROW_SPEED:
+          if (wpDeleteMark[wp])                       { xLbl = "KEEP"; yLbl = ""; }
+          else if (waypoints[wp].speed_um_s <= 1.0f)  yLbl = "DEL";
+          break;
+        case PROW_TEMP:
+          if (wpDeleteMark[wp])                       { xLbl = ""; yLbl = ""; }
+          else if (isnan(waypoints[wp].temp_c))       { xLbl = "SET"; yLbl = ""; }
+          else if (waypoints[wp].temp_c <= 25.0f)     yLbl = "--";
+          break;
+        default: break;
+      }
     } else {
       if      (settingsField == FIELD_CAL)       xLbl = "CAL";
       else if (settingsField == FIELD_TEMP)      xLbl = "OPEN";
+      else if (settingsField == FIELD_PROFILE)   xLbl = "OPEN";
       else if (settingsField == FIELD_WAIT_TEMP) xLbl = "YES";
       else                                       xLbl = "+";
       yLbl = (settingsField == FIELD_WAIT_TEMP) ? "NO" : "-";
@@ -1276,7 +1674,6 @@ void updateRunContent() {
   static char    prevRunBuf[20]= {0};
   static int     prevAngle     = INT_MIN;
   static char    prevEndBuf[20]= {0};
-  static char    prevPltBuf[20]= {0};
   static int32_t prevFilled    = -1;
 
   if (runScreenDirty) {
@@ -1287,7 +1684,6 @@ void updateRunContent() {
     prevRunBuf[0]  = '\0';
     prevAngle      = INT_MIN;
     prevEndBuf[0]  = '\0';
-    prevPltBuf[0]  = '\0';
     prevFilled     = -1;
     runScreenDirty = false;
   }
@@ -1298,6 +1694,7 @@ void updateRunContent() {
   float   actual_hz   = fabsf(stepper->getCurrentSpeedInMilliHz() / 1000.0f);
   float   actual_um_s = actual_hz * microns_per_step * stepToUmFactor();
   float   dist_xa_um  = stepsToUm(dist_xa_steps);
+  bool    peelActive  = (appState == PEELING || appState == PAUSED || appState == WAITING_FOR_TEMP);
 
   // ---- State label ----
   const char *stateStr = "IDLE";
@@ -1312,6 +1709,11 @@ void updateRunContent() {
     case CAL_HOMING:       stateStr = "CAL HOME";  stateCol = ST77XX_CYAN;   break;
     case CAL_RUNNING:      stateStr = "CAL RUN";   stateCol = ST77XX_CYAN;   break;
     default: break;
+  }
+  char segBuf[17];
+  if (peelActive && profileActive()) {   // e.g. "PEELING 3/4" — segment n of waypoints+1
+    snprintf(segBuf, sizeof(segBuf), "%s %d/%d", stateStr, segmentAtSteps(pos_steps) + 1, wpCount + 1);
+    stateStr = segBuf;
   }
   {
     // 16 chars × 12 px = 192 px — fits within LEFT_W=200 without overflowing into temp column
@@ -1357,7 +1759,7 @@ void updateRunContent() {
   }
 
   // ---- Set speed ----
-  snprintf(buf, sizeof(buf), "SET:%7.1fum/s", speed_um_s);
+  snprintf(buf, sizeof(buf), "SET:%7.1fum/s", peelActive ? speedAtSteps(pos_steps) : speed_um_s);
   if (strcmp(buf, prevSetBuf) != 0) {
     tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
     tft.setCursor(6 + X_OFF, SETSPD_Y);
@@ -1383,54 +1785,40 @@ void updateRunContent() {
     prevAngle = angle_deg;
   }
 
-  // ---- Time to end ----
+  // ---- Time left for the whole peel (hh:mm:ss) — drawn in the former PLT row ----
   {
     char endBuf[20];
-    if (appState == PEELING && speed_um_s > 0.0f && pos_um < dist_xa_um) {
-      snprintf(endBuf, sizeof(endBuf), "END:%7.1f s  ", (dist_xa_um - pos_um) / speed_um_s);
+    if (peelActive && pos_steps < dist_xa_steps) {
+      unsigned long left_s = (unsigned long)ceilf(timeToEndS(pos_steps));
+      char hms[14];
+      snprintf(hms, sizeof(hms), "%02lu:%02lu:%02lu", left_s / 3600UL, (left_s / 60UL) % 60UL, left_s % 60UL);
+      snprintf(endBuf, sizeof(endBuf), "END:%10s ", hms);
     } else {
-      snprintf(endBuf, sizeof(endBuf), "END:     -- s  ");
+      snprintf(endBuf, sizeof(endBuf), "END:  --:--:-- ");
     }
     if (strcmp(endBuf, prevEndBuf) != 0) {
       tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-      tft.setCursor(6 + X_OFF, PEELT_Y);
+      tft.setCursor(6 + X_OFF, TOEND_Y);
       tft.print(endBuf);
       memcpy(prevEndBuf, endBuf, sizeof(prevEndBuf));
     }
   }
 
-  // ---- Peel elapsed time ----
-  {
-    char ts[14];
-    if (appState == PEELING) {
-      unsigned long total_s = (millis() - peel_start_ms) / 1000UL;
-      int sec   = (int)(total_s % 60);
-      int tot_m = (int)(total_s / 60);
-      int mn    = tot_m % 60;
-      int hr    = (tot_m / 60) % 24;
-      int days  = tot_m / 1440;
-      if (days >= 10)     snprintf(ts, sizeof(ts), "%dd %02d:%02d",      days, hr, mn);
-      else if (days >= 1) snprintf(ts, sizeof(ts), "%dd %02d:%02d:%02d", days, hr, mn, sec);
-      else if (hr >= 1)   snprintf(ts, sizeof(ts), "%02d:%02d:%02d",     hr, mn, sec);
-      else                snprintf(ts, sizeof(ts), "%02d:%02d",          mn, sec);
-    } else {
-      snprintf(ts, sizeof(ts), "--");
+  // ---- Waypoint ticks above / below the progress bar ----
+  static uint16_t prevTickRev = 0xFFFF;
+  if (prevFilled < 0 || wpRev != prevTickRev) {
+    tft.fillRect(BAR_X, BAR_Y - 4,     BAR_W, 4, ST77XX_BLACK);
+    tft.fillRect(BAR_X, BAR_Y + BAR_H, BAR_W, 4, ST77XX_BLACK);
+    if (profileActive() && dist_xa_steps > 0) {
+      for (int i = 0; i < wpCount; i++) {
+        int32_t s = wpSteps(i);
+        if (s <= 0 || s >= dist_xa_steps) continue;
+        int16_t x = BAR_X + 1 + (int16_t)((int64_t)(BAR_W - 2) * s / dist_xa_steps);
+        tft.drawFastVLine(x, BAR_Y - 4,     4, ST77XX_YELLOW);
+        tft.drawFastVLine(x, BAR_Y + BAR_H, 4, ST77XX_YELLOW);
+      }
     }
-    int  tslen = strlen(ts);
-    int  lpad  = (11 - tslen) / 2;
-    char cb[16]; int ci = 0;
-    for (int j = 0; j < lpad; j++)  cb[ci++] = ' ';
-    for (int j = 0; j < tslen; j++) cb[ci++] = ts[j];
-    while (ci < 11)                  cb[ci++] = ' ';
-    cb[ci] = '\0';
-    char pltBuf[20];
-    snprintf(pltBuf, sizeof(pltBuf), "PLT:%s", cb);
-    if (strcmp(pltBuf, prevPltBuf) != 0) {
-      tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
-      tft.setCursor(6 + X_OFF, TOEND_Y);
-      tft.print(pltBuf);
-      memcpy(prevPltBuf, pltBuf, sizeof(prevPltBuf));
-    }
+    prevTickRev = wpRev;
   }
 
   // ---- Progress bar ----
@@ -1451,18 +1839,40 @@ void updateRunContent() {
 // =============================================================================
 // Settings screen
 // =============================================================================
+// 6 visible rows, 22 px apart; last row ends at 170+20=190, status line at 192.
+const int MENU_ROW_Y[6] = { 60, 82, 104, 126, 148, 170 };
+
+// Keep `sel` inside the 6-row window starting at `top`.
+int scrollTop(int sel, int top, int count) {
+  if (sel < top)     top = sel;
+  if (sel > top + 5) top = sel - 5;
+  return constrain(top, 0, max(0, count - 6));
+}
+
+// ▲ / ▼ at the right edge when rows are hidden above / below the window
+void drawScrollMarks(int top, int count) {
+  tft.fillRect(189, MENU_ROW_Y[0] + 2, 10, 7, ST77XX_BLACK);
+  tft.fillRect(189, MENU_ROW_Y[5] + 12, 10, 7, ST77XX_BLACK);
+  if (top > 0)
+    tft.fillTriangle(190, MENU_ROW_Y[0] + 8, 198, MENU_ROW_Y[0] + 8, 194, MENU_ROW_Y[0] + 2, ST77XX_CYAN);
+  if (top + 6 < count)
+    tft.fillTriangle(190, MENU_ROW_Y[5] + 12, 198, MENU_ROW_Y[5] + 12, 194, MENU_ROW_Y[5] + 18, ST77XX_CYAN);
+}
+
 void drawSettingsField(int idx, bool active) {
-  // 6 fields, 22 px apart; last field ends at 170+20=190, cal status at 192.
-  const int fieldY[6] = { 60, 82, 104, 126, 148, 170 };
-  tft.fillRect(0, fieldY[idx], LEFT_W, 20, ST77XX_BLACK);
-  char vbuf[24];
+  int slot = idx - settingsTop;
+  if (slot < 0 || slot > 5) return;
+  int y = MENU_ROW_Y[slot];
+  tft.fillRect(0, y, LEFT_W, 20, ST77XX_BLACK);
+  char vbuf[28];
   if (active) {
     tft.setTextSize(2);
     tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-    tft.setCursor(6, fieldY[idx]);
+    tft.setCursor(6, y);
     tft.print(">");
-    tft.setCursor(22, fieldY[idx]);
+    tft.setCursor(22, y);
     switch (idx) {
+      case FIELD_PROFILE:   snprintf(vbuf, sizeof(vbuf), "PROF:%dpt %s", wpCount, profileEnabled ? "ON" : "OFF"); break;
       case FIELD_ANGLE:     snprintf(vbuf, sizeof(vbuf), "ANG: %2d deg  ", angle_deg);                       break;
       case FIELD_SPEED:     snprintf(vbuf, sizeof(vbuf), "SPD:%.1fum/s ", speed_um_s);                       break;
       case FIELD_START:     snprintf(vbuf, sizeof(vbuf), "ST: %.0fum   ", start_pos_um);                     break;
@@ -1474,8 +1884,9 @@ void drawSettingsField(int idx, bool active) {
   } else {
     tft.setTextSize(1);
     tft.setTextColor(0x8410, ST77XX_BLACK);
-    tft.setCursor(16, fieldY[idx]);
+    tft.setCursor(16, y);
     switch (idx) {
+      case FIELD_PROFILE:   snprintf(vbuf, sizeof(vbuf), "PROFILE: %d pts %s", wpCount, profileEnabled ? "ON" : "OFF"); break;
       case FIELD_ANGLE:     snprintf(vbuf, sizeof(vbuf), "ANG: %d deg", angle_deg);                      break;
       case FIELD_SPEED:     snprintf(vbuf, sizeof(vbuf), "SPD: %.1f um/s", speed_um_s);                  break;
       case FIELD_START:     snprintf(vbuf, sizeof(vbuf), "START: %.0f um", start_pos_um);                break;
@@ -1520,6 +1931,46 @@ void drawTempSubField(int idx, bool active) {
     }
     tft.print(vbuf);
   }
+}
+
+void drawProfileRow(int row, bool active) {
+  int slot = row - profileTop;
+  if (slot < 0 || slot > 5) return;
+  int y = MENU_ROW_Y[slot];
+  tft.fillRect(0, y, LEFT_W, 20, ST77XX_BLACK);
+  int wp;
+  ProfileRowKind kind = profileRowKind(row, &wp);
+  bool marked = (wp >= 0 && wpDeleteMark[wp]);
+  const Waypoint *w = (wp >= 0) ? &waypoints[wp] : NULL;
+  char vbuf[28];
+  switch (kind) {
+    case PROW_BACK:   snprintf(vbuf, sizeof(vbuf), "< BACK"); break;
+    case PROW_ENABLE: snprintf(vbuf, sizeof(vbuf), active ? "PROF: %s" : "PROFILE: %s", profileEnabled ? "ON" : "OFF"); break;
+    case PROW_POS:    snprintf(vbuf, sizeof(vbuf), active ? "%d AT:%.0fum" : "WP%d AT: %.0f um", wp + 1, w->pos_um); break;
+    case PROW_SPEED:
+      if (marked)     snprintf(vbuf, sizeof(vbuf), active ? "%d V: DEL" : "WP%d SPD: DELETE", wp + 1);
+      else            snprintf(vbuf, sizeof(vbuf), active ? "%d V:%.*fum/s" : "WP%d SPD: %.*f um/s",
+                               wp + 1, w->speed_um_s >= 1000.0f ? 0 : 1, w->speed_um_s);
+      break;
+    case PROW_TEMP:
+      if (isnan(w->temp_c)) snprintf(vbuf, sizeof(vbuf), active ? "%d T: --" : "WP%d TEMP: no change", wp + 1);
+      else                  snprintf(vbuf, sizeof(vbuf), active ? "%d T:%.1fC" : "WP%d TEMP: %.1f C", wp + 1, w->temp_c);
+      break;
+    case PROW_ADD:    snprintf(vbuf, sizeof(vbuf), wpCount < MAX_WAYPOINTS ? "+ ADD POINT" : "MAX 32 PTS"); break;
+  }
+  if (active) {
+    tft.setTextSize(2);
+    tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
+    tft.setCursor(6, y);
+    tft.print(">");
+    tft.setTextColor(marked ? ST77XX_RED : ST77XX_YELLOW, ST77XX_BLACK);
+    tft.setCursor(22, y);
+  } else {
+    tft.setTextSize(1);
+    tft.setTextColor(marked ? 0xA208 : (kind == PROW_ADD ? ST77XX_CYAN : 0x8410), ST77XX_BLACK);
+    tft.setCursor(16, y);
+  }
+  tft.print(vbuf);
 }
 
 void drawSettingsHint(int) {
@@ -1729,16 +2180,52 @@ void updateSettingsContent() {
       drawTempSubField(curIdx, true);
     }
     prevTempFieldIdx = curIdx;
-  } else {
-    int  curIdx    = (int)settingsField;
-    bool firstDraw = (prevSettingsFieldIdx < 0);
+  } else if (inProfileSubMenu) {
+    static int prevTop = -1, prevCount = -1;
+    int  count     = profileRowCount();
+    profileRow     = constrain(profileRow, 0, count - 1);
+    profileTop     = scrollTop(profileRow, profileTop, count);
+    bool firstDraw = (prevProfileRow < 0);
     if (firstDraw) {
+      tft.setTextSize(2);
+      tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+      tft.setCursor((LEFT_W - 8 * 12) / 2, STATE_Y);
+      tft.print("PROFILE ");
+      drawSettingsHint(0);
+    }
+    if (firstDraw || profileTop != prevTop || count != prevCount) {
+      for (int r = profileTop; r < profileTop + 6; r++) {
+        if (r < count) drawProfileRow(r, r == profileRow);
+        else           tft.fillRect(0, MENU_ROW_Y[r - profileTop], LEFT_W, 20, ST77XX_BLACK);
+      }
+    } else if (prevProfileRow != profileRow) {
+      drawProfileRow(prevProfileRow, false);
+      drawProfileRow(profileRow, true);
+    } else {
+      drawProfileRow(profileRow, true);
+    }
+    drawScrollMarks(profileTop, count);
+    char vbuf[24];
+    tft.setTextSize(1);
+    tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+    tft.setCursor(6, 192);
+    snprintf(vbuf, sizeof(vbuf), "%2d/%d POINTS        ", wpCount, MAX_WAYPOINTS);
+    tft.print(vbuf);
+    prevProfileRow = profileRow;
+    prevTop        = profileTop;
+    prevCount      = count;
+  } else {
+    static int prevTop = -1;
+    int  curIdx    = (int)settingsField;
+    settingsTop    = scrollTop(curIdx, settingsTop, FIELD_COUNT);
+    bool firstDraw = (prevSettingsFieldIdx < 0);
+    if (firstDraw || settingsTop != prevTop) {
       tft.setTextSize(2);
       tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
       tft.setCursor((LEFT_W - 8 * 12) / 2, STATE_Y);
       tft.print("SETTINGS");
       drawSettingsHint(curIdx);
-      for (int i = 0; i < 6; i++) drawSettingsField(i, i == curIdx);
+      for (int i = settingsTop; i < settingsTop + 6; i++) drawSettingsField(i, i == curIdx);
       char  vbuf[24];
       float dist_xa_um = stepsToUm(dist_xa_steps);
       tft.setTextSize(1);
@@ -1758,7 +2245,9 @@ void updateSettingsContent() {
     } else {
       drawSettingsField(curIdx, true);
     }
+    drawScrollMarks(settingsTop, FIELD_COUNT);
     prevSettingsFieldIdx = curIdx;
+    prevTop              = settingsTop;
   }
 }
 
@@ -1829,7 +2318,7 @@ void initUI() {
   tft.setTextSize(1);
   tft.setTextColor(0x8410, ST77XX_BLACK); // dark gray
   tft.setCursor(82, 3);
-  tft.print("v4.5.0");
+  tft.print("v4.6.0");
 
   drawWifiIcon(0);
   updateRunContent();
@@ -1908,11 +2397,11 @@ void setup() {
 // =============================================================================
 // Immediate WebSocket status push (also called by the 100 ms heartbeat)
 // =============================================================================
-static void sendWsJson() {
-  if (ws.count() == 0) return;
-
+static void buildStatusJson(char *json, size_t jsonSize) {
   unsigned long now   = millis();
-  float pos_um        = stepsToUm(stepper->getCurrentPosition());
+  int32_t pos_steps   = stepper->getCurrentPosition();
+  float pos_um        = stepsToUm(pos_steps);
+  bool  peelActive    = (appState == PEELING || appState == PAUSED || appState == WAITING_FOR_TEMP);
   float actual_hz     = stepper->getCurrentSpeedInMilliHz() / 1000.0f;
   float actual_um_s   = actual_hz * microns_per_step * stepToUmFactor();
   float dist_xa_um    = stepsToUm(dist_xa_steps);
@@ -1925,6 +2414,7 @@ static void sendWsJson() {
     case MOVING_TO_START:  stateStr = "TO_START";   break;
     case WAITING_FOR_TEMP: stateStr = "WAIT_TEMP";  break;
     case PEELING:          stateStr = "PEELING";    break;
+    case PAUSED:           stateStr = "PAUSED";     break;
     case HOMING:           stateStr = "HOMING";     break;
     case SETTINGS:         stateStr = "SETTINGS";   break;
     case CAL_HOMING:       stateStr = "CAL_HOME";   break;
@@ -1936,8 +2426,7 @@ static void sendWsJson() {
   if (isnan(lastTempC)) snprintf(tempBuf, sizeof(tempBuf), "null");
   else                  snprintf(tempBuf, sizeof(tempBuf), "%.1f", lastTempC);
 
-  char json[660];
-  snprintf(json, sizeof(json),
+  snprintf(json, jsonSize,
     "{\"state\":\"%s\","
     "\"position\":%d,"
     "\"speed\":%d,"
@@ -1966,7 +2455,17 @@ static void sendWsJson() {
     "\"ki\":%.3f,"
     "\"kd\":%.1f,"
     "\"ip\":\"%s\","
-    "\"has_homed\":%s}",
+    "\"has_homed\":%s,"
+    "\"speed_active\":%.1f,"
+    "\"time_left_s\":%.0f,"
+    "\"profile_on\":%s,"
+    "\"wp_count\":%d,"
+    "\"wp_seg\":%d,"
+    "\"wp_rev\":%u,"
+    "\"settings_top\":%d,"
+    "\"in_prof_sub\":%s,"
+    "\"prof_row\":%d,"
+    "\"prof_top\":%d}",
     stateStr,
     (int)stepper->getCurrentPosition(),
     (int)actual_hz,
@@ -1998,8 +2497,47 @@ static void sendWsJson() {
     ki,
     kd,
     wifiIpStr,
-    hasHomed ? "true" : "false"
+    hasHomed ? "true" : "false",
+    peelActive ? speedAtSteps(pos_steps) : speed_um_s,
+    (peelActive && pos_steps < dist_xa_steps) ? ceilf(timeToEndS(pos_steps)) : -1.0f,
+    profileEnabled ? "true" : "false",
+    (int)wpCount,
+    peelActive ? segmentAtSteps(pos_steps) : 0,
+    (unsigned)wpRev,
+    settingsTop,
+    inProfileSubMenu ? "true" : "false",
+    profileRow,
+    profileTop
   );
+
+}
+
+// Waypoint list — sent apart from the 100 ms heartbeat (up to ~800 bytes):
+// on change (at most every 500 ms) and every 5 s for clients that connect later.
+static void sendProfileJson() {
+  char json[900];
+  int n = snprintf(json, sizeof(json), "{\"type\":\"profile\",\"rev\":%u,\"on\":%s,\"wp\":[",
+                   (unsigned)wpRev, profileEnabled ? "true" : "false");
+  for (int i = 0; i < wpCount && n < (int)sizeof(json) - 40; i++) {
+    char t[12];
+    if (isnan(waypoints[i].temp_c)) snprintf(t, sizeof(t), "null");
+    else                            snprintf(t, sizeof(t), "%.1f", waypoints[i].temp_c);
+    n += snprintf(json + n, sizeof(json) - n, "%s[%.0f,%.1f,%s,%d]", i ? "," : "",
+                  waypoints[i].pos_um, waypoints[i].speed_um_s, t, wpDeleteMark[i] ? 1 : 0);
+  }
+  snprintf(json + n, sizeof(json) - n, "]}");
+  if (Serial && Serial.availableForWrite() >= (int)strlen(json)) Serial.println(json);
+  if (ws.count() > 0) ws.textAll(json);
+}
+
+
+// =============================================================================
+// Immediate WebSocket status push (also called by the 100 ms heartbeat)
+// =============================================================================
+static void sendWsJson() {
+  if (ws.count() == 0) return;
+  char json[900];
+  buildStatusJson(json, sizeof(json));
 
   if (Serial) {
     if (Serial.availableForWrite() >= strlen(json)) {
@@ -2283,9 +2821,30 @@ void loop() {
       break;
 
     case PEELING:
+      // Waypoint reached: switch speed and heater setpoint; with WAIT TEMP, hold until within ±2 °C
+      if (nextWp < wpCount && stepper->getCurrentPosition() >= nextWpSteps) {
+        int32_t pos = stepper->getCurrentPosition();
+        bool tempChanged = false;
+        while (nextWp < wpCount && wpSteps(nextWp) <= pos) {
+          float t = waypoints[nextWp].temp_c;
+          if (!isnan(t) && t != tempSetpoint) { tempSetpoint = t; tempChanged = true; }
+          nextWp++;
+        }
+        nextWpSteps = (nextWp < wpCount) ? wpSteps(nextWp) : INT32_MAX;
+        if (tempChanged && waitForTemp && (isnan(lastTempC) || fabsf(lastTempC - tempSetpoint) > 2.0f)) {
+          stepper->stopMove();
+          while (stepper->isRunning()) {}
+          appState = WAITING_FOR_TEMP;   // motor stays enabled; startPeeling() continues from here
+          updateButtons();
+          break;
+        }
+        stepper->setSpeedInMilliHz(speedUmToMilliHz(speedAtSteps(pos)));
+        stepper->applySpeedAcceleration();
+      }
       // Motor reached dist_xa_steps
       if (!stepper->isRunning()) {
         disableMotor();
+        endProfileRun();
         if (tempCtrlAutoEnabled) {
           tempControlActive   = false;
           heaterDuty          = 0;
@@ -2428,11 +2987,6 @@ void loop() {
 
     // Periodic JSON heartbeat — Serial + WebSocket broadcast
     {
-      float pos_um      = stepsToUm(stepper->getCurrentPosition());
-      float actual_hz   = stepper->getCurrentSpeedInMilliHz() / 1000.0f;
-      float actual_um_s = actual_hz * microns_per_step * stepToUmFactor();
-      float dist_xa_um  = stepsToUm(dist_xa_steps);
-      unsigned long peel_elapsed = (appState == PEELING) ? (now - peel_start_ms) : 0UL;
       int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
       int currBars    = rssiToBars(rssi);
       int clientCount = (int)ws.count();
@@ -2448,92 +3002,20 @@ void loop() {
         prevClientCount = clientCount;
       }
 
-      const char *stateStr;
-      switch (appState) {
-        case MOVING:           stateStr = "MOVING";     break;
-        case MOVING_TO_START:  stateStr = "TO_START";   break;
-        case WAITING_FOR_TEMP: stateStr = "WAIT_TEMP";  break;
-        case PEELING:          stateStr = "PEELING";    break;
-        case PAUSED:           stateStr = "PAUSED";     break;
-        case HOMING:           stateStr = "HOMING";     break;
-        case SETTINGS:         stateStr = "SETTINGS";   break;
-        case CAL_HOMING:       stateStr = "CAL_HOME";   break;
-        case CAL_RUNNING:      stateStr = "CAL_RUN";    break;
-        default:               stateStr = "IDLE";       break;
-      }
-
-      char tempBuf[12];
-      if (isnan(lastTempC)) snprintf(tempBuf, sizeof(tempBuf), "null");
-      else                  snprintf(tempBuf, sizeof(tempBuf), "%.1f", lastTempC);
-
-      char json[660];
-      snprintf(json, sizeof(json),
-        "{\"state\":\"%s\","
-        "\"position\":%d,"
-        "\"speed\":%d,"
-        "\"pos_um\":%.2f,"
-        "\"speed_um\":%.2f,"
-        "\"speed_set\":%.1f,"
-        "\"angle\":%d,"
-        "\"spr\":%d,"
-        "\"dist_xa_steps\":%d,"
-        "\"dist_xa_um\":%.2f,"
-        "\"start_pos_um\":%.1f,"
-        "\"peel_elapsed_ms\":%lu,"
-        "\"warning_active\":%s,"
-        "\"settings_field\":%d,"
-        "\"in_temp_sub\":%s,"
-        "\"temp_field\":%d,"
-        "\"btn\":[%s,%s,%s,%s],"
-        "\"rssi\":%d,"
-        "\"clients\":%d,"
-        "\"temp_c\":%s,"
-        "\"heater_duty\":%d,"
-        "\"temp_setpoint\":%.1f,"
-        "\"temp_ctrl_active\":%s,"
-        "\"wait_for_temp\":%s,"
-        "\"kp\":%.2f,"
-        "\"ki\":%.3f,"
-        "\"kd\":%.1f,"
-        "\"ip\":\"%s\","
-        "\"has_homed\":%s}",
-        stateStr,
-        (int)stepper->getCurrentPosition(),
-        (int)actual_hz,
-        pos_um,
-        actual_um_s,
-        speed_um_s,
-        angle_deg,
-        steps_per_rev,
-        (int)dist_xa_steps,
-        dist_xa_um,
-        start_pos_um,
-        peel_elapsed,
-        (millis() < warningUntil) ? "true" : "false",
-        (int)settingsField,
-        inTempSubMenu ? "true" : "false",
-        (int)tempField,
-        btnDown[IDX_A] ? "true" : "false",
-        btnDown[IDX_B] ? "true" : "false",
-        btnDown[IDX_X] ? "true" : "false",
-        btnDown[IDX_Y] ? "true" : "false",
-        rssi,
-        (int)ws.count(),
-        tempBuf,
-        (int)heaterDuty,
-        tempSetpoint,
-        tempControlActive ? "true" : "false",
-        waitForTemp ? "true" : "false",
-        kp,
-        ki,
-        kd,
-        wifiIpStr,
-        hasHomed ? "true" : "false"
-      );
+      char json[900];
+      buildStatusJson(json, sizeof(json));
 
       if (Serial) Serial.println(json);
       ws.cleanupClients();
       if (ws.count() > 0) ws.textAll(json);
+
+      static uint16_t      sentWpRev     = 0xFFFF;
+      static unsigned long lastProfileMs = 0;
+      if ((wpRev != sentWpRev && now - lastProfileMs >= 500) || now - lastProfileMs >= 5000) {
+        sendProfileJson();
+        sentWpRev     = wpRev;
+        lastProfileMs = now;
+      }
     }
   }
 }
