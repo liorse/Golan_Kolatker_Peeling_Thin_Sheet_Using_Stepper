@@ -328,6 +328,12 @@ char            wifiIpStr[40]    = "WiFi: connecting";
 static bool     serverStarted    = false;
 static unsigned long wifiStartMs = 0;
 static int      prevRssiBars     = -1;   // tracks last drawn WiFi icon level
+// Last STA disconnect (written by the WiFi event task, read by loop()) — for diagnosing
+// failed connections: reason = wifi_err_reason_t (201 = AP not found, 15/204 = bad password,
+// 2/202/203 = auth/assoc rejected), rssi = AP signal at the failed attempt (0 = AP not seen)
+volatile uint8_t wifiDiscReason  = 0;
+volatile int8_t  wifiDiscRssi    = 0;
+volatile uint32_t wifiDiscCount  = 0;
 static int      prevClientCount  = -1;   // tracks last drawn WebSocket client count
 static bool     ipStripDirty    = true;  // forces IP strip redraw after updateButtons()
 static bool     runScreenDirty  = false; // forces full run-screen redraw after settings exit
@@ -2383,11 +2389,22 @@ void setup() {
   digitalWrite(TFT_BL, HIGH);
 
   // WiFi — non-blocking station mode; server starts once connected (see loop)
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    // 36 (STA_LEAVING) is the core's own retry tearing down the attempt — keep the real cause
+    if (info.wifi_sta_disconnected.reason == WIFI_REASON_STA_LEAVING) return;
+    wifiDiscReason = info.wifi_sta_disconnected.reason;
+    wifiDiscRssi   = info.wifi_sta_disconnected.rssi;
+    wifiDiscCount  = wifiDiscCount + 1;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
+  // Campus SSIDs are served by many APs: scan every channel and join the strongest,
+  // instead of the first AP found (default fast scan)
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.setSleep(false);           // disable modem sleep — prevents periodic disconnections
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);  // 19.5 dBm: maximum TX power
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);  // 19.5 dBm max — must follow begin(): rejected before STA starts
   wifiStartMs = millis();
 
   delay(500);  // ESP32 UART is always ready; brief pause for USB-CDC enumeration
@@ -2445,6 +2462,8 @@ static void buildStatusJson(char *json, size_t jsonSize) {
     "\"temp_field\":%d,"
     "\"btn\":[%s,%s,%s,%s],"
     "\"rssi\":%d,"
+    "\"wifi_reason\":%u,"
+    "\"wifi_disc_rssi\":%d,"
     "\"clients\":%d,"
     "\"temp_c\":%s,"
     "\"heater_duty\":%d,"
@@ -2487,6 +2506,7 @@ static void buildStatusJson(char *json, size_t jsonSize) {
     btnDown[IDX_X] ? "true" : "false",
     btnDown[IDX_Y] ? "true" : "false",
     rssi,
+    (unsigned)wifiDiscReason, (int)wifiDiscRssi,
     (int)ws.count(),
     tempBuf,
     (int)heaterDuty,
@@ -2590,9 +2610,24 @@ void loop() {
     prevWifiStatus = wifiStatus;
   }
 
+  // Report failed connection attempts on serial (at most every 5 s; non-JSON lines are ignored by the bridges)
+  {
+    static uint32_t prevDiscCount = 0;
+    static unsigned long lastDiscLogMs = 0;
+    if (wifiDiscCount != prevDiscCount && wifiStatus != WL_CONNECTED && now - lastDiscLogMs >= 5000) {
+      lastDiscLogMs = now;
+      Serial.printf("[wifi] '%s' failed: reason=%u (%s) rssi=%d dBm attempts=%lu\n",
+                    WIFI_SSID, wifiDiscReason,
+                    WiFi.disconnectReasonName((wifi_err_reason_t)wifiDiscReason),
+                    wifiDiscRssi, (unsigned long)wifiDiscCount);
+      prevDiscCount = wifiDiscCount;
+    }
+  }
+
   if (!serverStarted && millis() - wifiStartMs > 10000) {
     serverStarted = true;  // give up — run offline
-    snprintf(wifiIpStr, sizeof(wifiIpStr), "WiFi: offline");
+    snprintf(wifiIpStr, sizeof(wifiIpStr), wifiDiscReason == WIFI_REASON_NO_AP_FOUND
+             ? "WiFi: NO AP" : "WiFi: offline");   // NO AP = SSID not heard (out of range / wrong name)
   }
 
   // ---- Button processing -------------------------------------------------------
