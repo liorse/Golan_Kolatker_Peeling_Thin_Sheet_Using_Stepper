@@ -162,7 +162,7 @@
 // ---- Physical constants -----------------------------------------------------
 // 1 full motor revolution = 1.5 mm linear travel.
 // Step size = 1500 / steps_per_rev µm  (runtime variable: microns_per_step).
-// CAL speed targets ≈1 mm/s at motor; calSpeedHz() computes this dynamically.
+// Homing, CAL and move-to-start run at travelSpeedHz() (TRAVEL_SPEED_UM_S = 3 mm/s at motor).
 
 // ---- FastAccelStepper -------------------------------------------------------
 FastAccelStepperEngine engine = FastAccelStepperEngine();
@@ -259,8 +259,8 @@ int settingsTop = 0;   // first settings field shown in the 6-row window
 SettingsField settingsField = FIELD_SPEED;
 
 // ---- User-configurable values -----------------------------------------------
-const int steps_per_rev  = 25600;      // fixed — matches DM542T DIP switches; not user-adjustable
-float   microns_per_step = 1500.0f / steps_per_rev;  // 0.05859375 µm/step
+const int steps_per_rev  = 12800;      // 1/64 microstepping (200 × 64) — must match DM542T DIP switches
+float   microns_per_step = 1500.0f / steps_per_rev;  // 0.1171875 µm/step
 int     angle_deg      = 30;
 float   speed_um_s     = 1.0f;
 float   start_pos_um   = 0.0f;
@@ -353,9 +353,11 @@ int  prevSettingsFieldIdx = -1;   // -1 = first draw needed
 // =============================================================================
 // Unit conversion
 // =============================================================================
-int calSpeedHz() {
-  // Targets ≈10 mm/s (10000 µm/s) at the motor → ≈5000 µm/s at the peel point.
-  int hz = (int)(10000.0f / microns_per_step);
+// Travel speed for homing, calibration and the move to the start position —
+// linear travel at the motor (lead screw), independent of the peel angle
+const float TRAVEL_SPEED_UM_S = 3000.0f;
+int travelSpeedHz() {
+  int hz = (int)(TRAVEL_SPEED_UM_S / microns_per_step);   // 25600 Hz at 1/64
   return hz < 1 ? 1 : hz;
 }
 
@@ -1307,8 +1309,8 @@ void startMoveToStart() {
   peel_start_ms    = 0;   // 0 = not started; startPeeling() arms it once
   appState = MOVING_TO_START;
   enableMotor();
-  stepper->setSpeedInHz(calSpeedHz() + 1); // Force FastAccelStepper ramp update
-  stepper->setSpeedInHz(calSpeedHz());
+  stepper->setSpeedInHz(travelSpeedHz() + 1); // Force FastAccelStepper ramp update
+  stepper->setSpeedInHz(travelSpeedHz());
   stepper->moveTo(umToSteps(start_pos_um));
   startPeelAt = 0;
 }
@@ -1334,15 +1336,15 @@ void startHoming() {
     updateButtons();
     return;
   }
-  stepper->setSpeedInHz(calSpeedHz() + 1); // Force FastAccelStepper ramp update
-  stepper->setSpeedInHz(calSpeedHz());
+  stepper->setSpeedInHz(travelSpeedHz() + 1); // Force FastAccelStepper ramp update
+  stepper->setSpeedInHz(travelSpeedHz());
   stepper->runBackward();
 }
 
 void startCal() {
   enableMotor();
-  stepper->setSpeedInHz(calSpeedHz() + 1); // Force FastAccelStepper ramp update
-  stepper->setSpeedInHz(calSpeedHz());
+  stepper->setSpeedInHz(travelSpeedHz() + 1); // Force FastAccelStepper ramp update
+  stepper->setSpeedInHz(travelSpeedHz());
   if (!digitalRead(LIMIT_SW_X)) {          // already at home switch — skip homing
     stepper->setCurrentPosition(0);
     limitYStableAt = 0;
@@ -2375,7 +2377,7 @@ void setup() {
   engine.init();
   stepper = engine.stepperConnectToPin(stepPinStepper);
   if (stepper) {
-    stepper->setDirectionPin(dirPinStepper, true, 40);
+    stepper->setDirectionPin(dirPinStepper, false, 40);   // false = DIR LOW counts up (motor direction reversed for new PCB)
     stepper->setEnablePin(enablePinStepper, true);  // active HIGH: ENA- tied to GND, MCU drives ENA+
     stepper->setAutoEnable(false);
     stepper->disableOutputs();
@@ -2702,7 +2704,7 @@ void loop() {
       while (stepper->isRunning()) {}           // wait for PIO to flush buffered steps
       stepper->setCurrentPosition(0);
       if (appState == CAL_HOMING) {
-        stepper->setSpeedInHz(calSpeedHz());
+        stepper->setSpeedInHz(travelSpeedHz());
         stepper->runForward();
         limitYStableAt = 0;   // discard any Y noise accumulated during homing
         limitYPrev     = false;
@@ -2765,7 +2767,7 @@ void loop() {
       }
       case 'm': {
         int32_t pos = Serial.parseInt();
-        int32_t maxPos = dist_xa_steps > 0 ? dist_xa_steps : 478085;
+        int32_t maxPos = dist_xa_steps > 0 ? dist_xa_steps : 239042;   // ≈28 mm at 1/64
         pos = constrain(pos, (int32_t)0, maxPos);
         appState = MOVING;
         enableMotor();

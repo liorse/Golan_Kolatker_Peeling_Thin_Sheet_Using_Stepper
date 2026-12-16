@@ -50,7 +50,7 @@ This firmware:
 | Switches | Function | Recommendation |
 |---|---|---|
 | SW1–SW3 | Peak output current | Match to motor rated current |
-| SW4–SW6 | Microstep resolution | Match to firmware steps-per-rev setting (default 25600 steps/rev) |
+| SW4–SW6 | Microstep resolution | Match to firmware steps-per-rev setting (default 12800 steps/rev = 1/64) |
 | SW7 | Standby current reduction | ON = 50 % current at rest |
 | SW8 | Pulse active edge | ON = rising edge (default) |
 
