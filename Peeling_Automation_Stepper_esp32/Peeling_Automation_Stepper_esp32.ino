@@ -2,8 +2,8 @@
 // Project   : Peeling Thin Sheet Using Stepper Motor — ESP32 Controller
 // File      : Peeling_Automation_Stepper_esp32.ino
 // Author    : Lior Segev
-// Version   : 4.6.0-esp32
-// Date      : November 25, 2026
+// Version   : 4.6.1-esp32
+// Date      : December 22, 2026
 // =============================================================================
 //
 // OVERVIEW
@@ -642,7 +642,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.moveTo(cx-7,cy-11);ctx.lineTo(cx+7,cy-1);ctx.stroke();
     ctx.beginPath();ctx.moveTo(cx+7,cy-11);ctx.lineTo(cx-7,cy-1);ctx.stroke();
     setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-    ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
+    ctx.fillStyle='#848484';ctx.fillText('v4.6.1',82,4);
     return;
   }
   // dot
@@ -657,7 +657,7 @@ function drawWifiIcon(rssi,clients){
     ctx.beginPath();ctx.arc(cx,cy,r,Math.PI,0);ctx.stroke();
   });
   setFont(1);ctx.fillStyle=C.CY;ctx.fillText(String(clients||0),116,20);
-  ctx.fillStyle='#848484';ctx.fillText('v4.6.0',82,4);
+  ctx.fillStyle='#848484';ctx.fillText('v4.6.1',82,4);
 }
 
 function drawButtons(d){
@@ -2361,7 +2361,7 @@ void initUI() {
   tft.setTextSize(1);
   tft.setTextColor(0x8410, ST77XX_BLACK); // dark gray
   tft.setCursor(82, 3);
-  tft.print("v4.6.0");
+  tft.print("v4.6.1");
 
   drawWifiIcon(0);
   updateRunContent();
