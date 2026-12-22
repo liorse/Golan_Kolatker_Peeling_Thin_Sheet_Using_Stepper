@@ -174,8 +174,15 @@ Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
 // ---- Thermocouple -----------------------------------------------------------
 Adafruit_MAX31856 thermo(MAX_CS);   // hardware VSPI; DRDY read via digitalRead(MAX_DRDY)
 float         lastTempC      = NAN; // NAN until first valid reading
-unsigned long lastTempReadMs = 0;   // millis() of last SPI read (rate-limit to one per ~130 ms)
-unsigned long lastDrdyHighMs = 0;   // millis() when DRDY was last seen HIGH; init in setup()
+constexpr unsigned long TC_TIMEOUT_MS = 1000;
+constexpr unsigned long TC_RESET_MS = 2000;
+constexpr unsigned long TC_RETRY_MS = 3000;
+constexpr unsigned long TC_POLL_MS = 25;
+constexpr float HEATER_LIMIT_C = 120.0f;
+unsigned long lastValidTempMs = 0;
+uint8_t tcFault = 0;                    // raw MAX31856 status, independent of DRDY
+const char *tcStatus = "INIT";          // short enough for the TFT bar
+bool tcInitialized = false;
 
 // ---- Heater state -----------------------------------------------------------
 uint8_t heaterDuty = 0;            // current LEDC duty (0–255); updated by 'h' serial command
@@ -913,6 +920,8 @@ function drawTempColumn(d){
     ctx.fillStyle=C.RE;ctx.fillRect(TBAR_X+1,TBAR_TOP+1,TBAR_W-2,TBAR_H-2);
     const ftx=TBAR_X+Math.floor((TBAR_W-3*6)/2);
     drawText('FLT',ftx,TBAR_TOP+Math.floor(TBAR_H/2)-4,1,C.WH,C.RE);
+    const why=d.tc_fault?'0x'+d.tc_fault.toString(16).toUpperCase().padStart(2,'0'):d.tc_status;
+    drawText(why||'INIT',TBAR_X+2,TBAR_TOP+Math.floor(TBAR_H/2)+8,1,C.WH,C.RE);
     ctx.fillStyle=C.BK;ctx.fillRect(labelX,TBAR_TOP,TCOL_X+TCOL_W-labelX-1,TBAR_H);
   }else{
     const clampedT=Math.max(0,Math.min(120,tempC));
@@ -1241,11 +1250,18 @@ void cycleTempField() {
 // =============================================================================
 // Motor helpers
 // =============================================================================
+void serviceThermocouple();
+
 void enableMotor() {
   if (!motorEnabled) {
     stepper->enableOutputs();
-    delay(500);
     motorEnabled = true;
+    // Keep monitoring during the driver's settling interval.
+    const unsigned long enabledAt = millis();
+    while (motorEnabled && millis() - enabledAt < 500) {
+      serviceThermocouple();
+      delay(5);
+    }
   }
 }
 
@@ -1282,7 +1298,8 @@ void pauseAndWait() {
 }
 
 void resumePeeling() {
-  enableMotor();  // includes delay(500) for ENA- timing
+  enableMotor();
+  if (appState != PAUSED) return;  // sensor trip during motor settling
   int32_t pos = stepper->getCurrentPosition();
   stepper->setSpeedInMilliHz(speedUmToMilliHz(speedAtSteps(pos)));
   stepper->moveTo(dist_xa_steps);
@@ -1291,9 +1308,19 @@ void resumePeeling() {
   appState = PEELING;
 }
 
+bool heaterAllowed() {
+  return isfinite(lastTempC) && lastTempC < HEATER_LIMIT_C &&
+         millis() - lastValidTempMs < TC_TIMEOUT_MS;
+}
+
+bool runRequiresTemperature() {
+  return waitForTemp || (profileActive() && profileHasTemp());
+}
+
 void startMoveToStart() {
-  bool profileTemp = profileActive() && profileHasTemp();
-  if ((waitForTemp || profileTemp) && !tempControlActive) {
+  const bool needsHeat = runRequiresTemperature();
+  if (needsHeat && !heaterAllowed()) return;
+  if (needsHeat && !tempControlActive) {
     pidIntegral         = 0.0f;
     pidLastError        = 0.0f;
     pidFilteredDeriv    = 0.0f;
@@ -1309,6 +1336,7 @@ void startMoveToStart() {
   peel_start_ms    = 0;   // 0 = not started; startPeeling() arms it once
   appState = MOVING_TO_START;
   enableMotor();
+  if (appState != MOVING_TO_START) return;  // sensor trip during motor settling
   stepper->setSpeedInHz(travelSpeedHz() + 1); // Force FastAccelStepper ramp update
   stepper->setSpeedInHz(travelSpeedHz());
   stepper->moveTo(umToSteps(start_pos_um));
@@ -1416,7 +1444,7 @@ void onButtonPress(int idx) {
           if (tempField == TFIELD_BACK) {
             exitTempSubMenu();
           } else if (tempField == TFIELD_STARTSTOP) {
-            if (!tempControlActive) {
+            if (!tempControlActive && heaterAllowed()) {
               pidIntegral      = 0.0f;
               pidLastError     = 0.0f;
               pidFilteredDeriv = 0.0f;
@@ -2079,7 +2107,11 @@ void updateTempColumn() {
 
   // ---- Fault transition ----
   bool fault = isnan(lastTempC);
-  if (fault != prevFault) {
+  static uint8_t prevTcFault = 0;
+  static const char *prevTcStatus = "";
+  if (fault != prevFault || prevTcFault != tcFault || prevTcStatus != tcStatus) {
+    prevTcFault = tcFault;
+    prevTcStatus = tcStatus;
     forceBarRedraw = true;
     prevFault      = fault;
     prevFillH      = -1;
@@ -2150,6 +2182,9 @@ void updateTempColumn() {
       tft.setTextColor(ST77XX_WHITE, ST77XX_RED);
       tft.setCursor(TBAR_X + 2, TBAR_TOP + TBAR_H / 2 - 4);
       tft.print("FLT");
+      tft.setCursor(TBAR_X + 2, TBAR_TOP + TBAR_H / 2 + 8);
+      if (tcFault) tft.printf("0x%02X", (unsigned)tcFault);
+      else tft.print(tcStatus);
       tft.fillRect(labelX, TBAR_TOP, SCREEN_W - labelX, TBAR_H, ST77XX_BLACK);
       tft.drawFastHLine(TBAR_X - 4, spY, TBAR_W + 8, ST77XX_WHITE);
       // Restore setpoint label (erased by the label area clear above)
@@ -2335,6 +2370,143 @@ void initUI() {
 
 
 // =============================================================================
+// Thermocouple supervision and heater control
+// =============================================================================
+bool configureThermocouple() {
+  if (!thermo.begin()) return false;
+  thermo.setThermocoupleType(MAX31856_TCTYPE_K);
+  thermo.setNoiseFilter(MAX31856_NOISE_FILTER_50HZ);
+  thermo.setConversionMode(MAX31856_CONTINUOUS);
+  return true;
+}
+
+void stopHeating() {
+  if (heaterDuty || tempControlActive) {
+    ledcWrite(HEATER_PIN, 0);
+    heaterDuty = 0;
+    tempControlActive = false;
+    settingsDirty = true;
+  }
+  tempCtrlAutoEnabled = false;
+  // Cancel heat-dependent profiles even during a waypoint hold or pause.
+  // A fresh reading alone must never restart the heater or resume the run.
+  if (profileRunActive && runRequiresTemperature() &&
+      (appState == MOVING_TO_START || appState == WAITING_FOR_TEMP ||
+       appState == PEELING || appState == PAUSED)) {
+    hasHomed = false;
+    abortAndIdle();
+    updateButtons();
+  }
+}
+
+void reportTcFault(const char *reason, uint8_t status) {
+  lastTempC = NAN;
+  stopHeating();
+  if (tcFault == status && strcmp(tcStatus, reason) == 0) return;
+  tcFault = status;
+  tcStatus = reason;
+  Serial.printf("[TC] %s status=0x%02X DRDY=%d; heater off\n",
+                reason, (unsigned)status, digitalRead(MAX_DRDY));
+}
+
+void runHeaterPid(unsigned long nowMs) {
+  if (!tempControlActive) return;
+  if (lastPidRunMs == 0) {
+    // First tick: record timestamp, skip computation to get a valid dt next tick
+    lastPidRunMs = nowMs;
+  } else {
+    float dt    = (nowMs - lastPidRunMs) / 1000.0f;
+    lastPidRunMs = nowMs;
+    float error = tempSetpoint - lastTempC;
+    float duty_pct;
+
+    if (error > PID_BAND) {
+      duty_pct = 100.0f;                 // bang-bang: full power
+    } else if (error < -PID_BAND) {
+      duty_pct = 0.0f;                   // bang-bang: off
+    } else {
+      // PID zone
+      float p_term = kp * error;
+
+      pidIntegral += error * dt;
+      float i_limit = 50.0f / ki;
+      pidIntegral  = constrain(pidIntegral, -i_limit, i_limit);
+      float i_term = ki * pidIntegral;
+
+      float raw_deriv     = (error - pidLastError) / dt;
+      pidFilteredDeriv    = 0.7f * pidFilteredDeriv + 0.3f * raw_deriv;
+      float d_term        = kd * pidFilteredDeriv;
+      pidLastError        = error;
+
+      duty_pct = constrain(p_term + i_term + d_term, 0.0f, 100.0f);
+    }
+
+    heaterDuty = (uint8_t)(duty_pct * 255.0f / 100.0f + 0.5f);
+    ledcWrite(HEATER_PIN, heaterDuty);
+  }
+}
+
+void serviceThermocouple() {
+  static unsigned long lastPollMs = 0;
+  static unsigned long lastResetMs = 0;
+  static bool retrying = false;
+  const unsigned long now = millis();
+  const unsigned long age = now - lastValidTempMs;
+
+  // Check before accepting a late sample, even if DRDY is already asserted.
+  if (age >= TC_TIMEOUT_MS && isfinite(lastTempC)) {
+    reportTcFault(digitalRead(MAX_DRDY) == HIGH ? "HIGH" : "LOW", 0);
+  }
+  if (now - lastPollMs < TC_POLL_MS) return;
+  lastPollMs = now;
+
+  if (!tcInitialized) {
+    reportTcFault("INIT", 0);
+  } else {
+    // OV/UV can suspend conversions. Poll status even when DRDY stays high.
+    const bool ready = digitalRead(MAX_DRDY) == LOW;
+    const float sample = ready ? thermo.readThermocoupleTemperature() : NAN;
+    const bool released = ready && digitalRead(MAX_DRDY) == HIGH;
+    const uint8_t status = thermo.readFault();
+    if (status) {
+      reportTcFault("FLT", status);
+    } else if (released) {
+      // Reading the temperature must release DRDY. Repeated reads of a stuck
+      // low pin must never refresh the watchdog, even for plausible values.
+      if (isfinite(sample)) {
+        const bool recovered = !isfinite(lastTempC);
+        lastValidTempMs = now;
+        lastTempC = sample;
+        tcFault = 0;
+        tcStatus = "OK";
+        retrying = false;
+        if (sample >= HEATER_LIMIT_C) {
+          const bool wasHeating = heaterDuty || tempControlActive;
+          stopHeating();
+          if (wasHeating) Serial.println("[TC] over temperature; heater off");
+        } else {
+          runHeaterPid(now);
+        }
+        if (recovered) Serial.println("[TC] fresh temperature available");
+        return;
+      }
+      reportTcFault("DATA", 0);
+    } else if (age >= TC_TIMEOUT_MS) {
+      reportTcFault(ready ? "LOW" : "HIGH", 0);
+    }
+  }
+
+  // Only a verified conversion ends the outage. A successful begin() alone
+  // cannot authorize heating or restart an interrupted PID session.
+  if (retrying ? now - lastResetMs >= TC_RETRY_MS : age >= TC_RESET_MS) {
+    retrying = true;
+    lastResetMs = now;
+    Serial.println("[TC] reinitializing MAX31856");
+    tcInitialized = configureThermocouple();
+  }
+}
+
+// =============================================================================
 // setup
 // =============================================================================
 void setup() {
@@ -2351,10 +2523,8 @@ void setup() {
 
   // MAX31856 thermocouple amplifier (shares VSPI; SPI.begin() already called above)
   pinMode(MAX_DRDY, INPUT);
-  thermo.begin();
-  thermo.setThermocoupleType(MAX31856_TCTYPE_K);
-  thermo.setConversionMode(MAX31856_CONTINUOUS);
-  lastDrdyHighMs = millis();   // prevent false watchdog trigger during boot
+  tcInitialized = configureThermocouple();
+  lastValidTempMs = millis();  // startup grace only; NAN still blocks heating
 
   // Heater MOSFET — LEDC 1 kHz, 8-bit, starts off (10Hz is too low for ESP32 hardware timer divider and causes interrupt/timer stalls!)
   bool heaterOk = ledcAttach(HEATER_PIN, 1000, 8);
@@ -2467,7 +2637,7 @@ static void buildStatusJson(char *json, size_t jsonSize) {
     "\"wifi_reason\":%u,"
     "\"wifi_disc_rssi\":%d,"
     "\"clients\":%d,"
-    "\"temp_c\":%s,"
+    "\"temp_c\":%s,\"tc_status\":\"%s\",\"tc_fault\":%u,"
     "\"heater_duty\":%d,"
     "\"temp_setpoint\":%.1f,"
     "\"temp_ctrl_active\":%s,"
@@ -2510,7 +2680,7 @@ static void buildStatusJson(char *json, size_t jsonSize) {
     rssi,
     (unsigned)wifiDiscReason, (int)wifiDiscRssi,
     (int)ws.count(),
-    tempBuf,
+    tempBuf, tcStatus, (unsigned)tcFault,
     (int)heaterDuty,
     tempSetpoint,
     tempControlActive ? "true" : "false",
@@ -2558,7 +2728,7 @@ static void sendProfileJson() {
 // =============================================================================
 static void sendWsJson() {
   if (ws.count() == 0) return;
-  char json[900];
+  char json[1024];
   buildStatusJson(json, sizeof(json));
 
   if (Serial) {
@@ -2584,6 +2754,7 @@ static void sendWsJson() {
 // loop
 // =============================================================================
 void loop() {
+  serviceThermocouple();
   unsigned long now = millis();
 
   // ---- Non-blocking WiFi / web server start ------------------------------------
@@ -2782,6 +2953,10 @@ void loop() {
         if (tempControlActive) {
           Serial.println("{\"error\":\"heater manual override blocked — temp control is active\"}");
         } else {
+          if (duty > 0 && !heaterAllowed()) {
+            Serial.println("{\"error\":\"heater blocked: temperature unavailable or over limit\"}");
+            break;
+          }
           duty = constrain(duty, 0, 255);
           heaterDuty = (uint8_t)duty;
           ledcWrite(HEATER_PIN, heaterDuty);
@@ -2814,6 +2989,8 @@ void loop() {
       }
     }
   }
+
+  serviceThermocouple();  // recheck after button handling and serial parsing
 
   // ---- State machine -----------------------------------------------------------
   switch (appState) {
@@ -2851,7 +3028,7 @@ void loop() {
 
     case WAITING_FOR_TEMP:
       // Start peel once temperature is within ±2 °C of setpoint
-      if (!isnan(lastTempC) && fabsf(lastTempC - tempSetpoint) <= 2.0f) {
+      if (tempControlActive && heaterAllowed() && fabsf(lastTempC - tempSetpoint) <= 2.0f) {
         startPeeling();
         updateButtons();
       }
@@ -2957,71 +3134,6 @@ void loop() {
       }
     }
 
-    // ---- Temperature reading (non-blocking, rate-limited, with watchdog) -------
-    {
-      bool drdyLow = (digitalRead(MAX_DRDY) == LOW);
-      if (drdyLow) {
-        unsigned long nowMs = millis();
-        if (nowMs - lastTempReadMs >= 130) {       // one read per ~143 ms conversion window
-          float t      = thermo.readThermocoupleTemperature();
-          lastTempC    = thermo.readFault() ? NAN : t;
-          lastTempReadMs = nowMs;
-          lastDrdyHighMs = nowMs;                  // successful read = chip alive
-
-          // ---- Temperature PID control ----------------------------------------
-          if (tempControlActive) {
-            // Safety cutoffs — force heater off and skip PID
-            if (isnan(lastTempC) || lastTempC >= 120.0f) {
-              heaterDuty = 0;
-              ledcWrite(HEATER_PIN, 0);
-            } else if (lastPidRunMs == 0) {
-              // First tick: record timestamp, skip computation to get a valid dt next tick
-              lastPidRunMs = nowMs;
-            } else {
-              float dt    = (nowMs - lastPidRunMs) / 1000.0f;
-              lastPidRunMs = nowMs;
-              float error = tempSetpoint - lastTempC;
-              float duty_pct;
-
-              if (error > PID_BAND) {
-                duty_pct = 100.0f;                 // bang-bang: full power
-              } else if (error < -PID_BAND) {
-                duty_pct = 0.0f;                   // bang-bang: off
-              } else {
-                // PID zone
-                float p_term = kp * error;
-
-                pidIntegral += error * dt;
-                float i_limit = 50.0f / ki;
-                pidIntegral  = constrain(pidIntegral, -i_limit, i_limit);
-                float i_term = ki * pidIntegral;
-
-                float raw_deriv     = (error - pidLastError) / dt;
-                pidFilteredDeriv    = 0.7f * pidFilteredDeriv + 0.3f * raw_deriv;
-                float d_term        = kd * pidFilteredDeriv;
-                pidLastError        = error;
-
-                duty_pct = constrain(p_term + i_term + d_term, 0.0f, 100.0f);
-              }
-
-              heaterDuty = (uint8_t)(duty_pct * 255.0f / 100.0f + 0.5f);
-              ledcWrite(HEATER_PIN, heaterDuty);
-            }
-          }
-        }
-        // Watchdog: DRDY stuck LOW for >3 s means chip is confused — reinit
-        if (millis() - lastDrdyHighMs > 3000) {
-          thermo.begin();
-          thermo.setThermocoupleType(MAX31856_TCTYPE_K);
-          thermo.setConversionMode(MAX31856_CONTINUOUS);
-          lastTempC      = NAN;
-          lastDrdyHighMs = millis();
-        }
-      } else {
-        lastDrdyHighMs = millis();                 // DRDY HIGH = chip healthy
-      }
-    }
-
     // Periodic JSON heartbeat — Serial + WebSocket broadcast
     {
       int rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
@@ -3039,7 +3151,7 @@ void loop() {
         prevClientCount = clientCount;
       }
 
-      char json[900];
+      char json[1024];
       buildStatusJson(json, sizeof(json));
 
       if (Serial) Serial.println(json);
